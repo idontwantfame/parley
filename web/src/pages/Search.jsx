@@ -4,6 +4,7 @@ import { api } from '../api.js';
 import { useGuild } from '../GuildContext.jsx';
 import { Page, PageHead } from '../components/Page.jsx';
 import { Avatar, Icon, Empty } from '../components/ui.jsx';
+import { fmtDateLong, fmtDateShort, fmtTime } from '../lib/format.js';
 
 // The server returns at most this many matches per search.
 const SEARCH_RESULT_CAP = 50;
@@ -27,12 +28,19 @@ function highlight(text, q) {
 
 function ResultRow({ row, q }) {
   return (
-    <Link to={`/meetings/${row.meeting_id}`} className="flex items-start gap-3 px-4 py-3.5 hover:bg-surface-2 transition-colors no-underline group">
+    <Link to={`/meetings/${row.meeting_id}#line-${row.id}`} className="flex items-start gap-3 px-4 py-3.5 hover:bg-surface-2 transition-colors no-underline group">
       <Avatar name={row.display_name} size={30} />
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-ink">{row.display_name}</span>
-          <span className="text-xs text-muted group-hover:text-primary inline-flex items-center gap-1">in meeting #{row.meeting_id} <Icon.ArrowUpRight width={12} height={12} /></span>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-sm font-semibold text-ink shrink-0">{row.display_name}</span>
+          <span className="text-xs text-muted group-hover:text-primary inline-flex items-center gap-1 min-w-0">
+            <span className="truncate">
+              {row.meeting_title ? `${row.meeting_title} · ${fmtDateShort(row.meeting_started_at)}` : fmtDateLong(row.meeting_started_at)}
+              {/* start_ms is the wall-clock capture time (Unix ms), not an offset. */}
+              {' · '}{fmtTime(row.start_ms)}
+            </span>
+            <Icon.ArrowUpRight width={12} height={12} className="shrink-0" />
+          </span>
         </div>
         <p className="text-[13.5px] text-ink-2 leading-relaxed mt-0.5 line-clamp-2">{highlight(row.text, q)}</p>
       </div>
@@ -96,7 +104,7 @@ export default function Search() {
             </ul>
           </>
         ) : (
-          <Empty icon={Icon.Search} title="Search your meetings" body="Find any moment by what was said. Results link straight to the meeting." />
+          <Empty icon={Icon.Search} title="Search your meetings" body="Find any moment by what was said. Results open the transcript at that line." />
         )}
     </Page>
   );

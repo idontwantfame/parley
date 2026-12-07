@@ -53,7 +53,7 @@ test('GET meeting detail includes its todos and list neighbours', async (t) => {
   const bundle = await (await call('GET', `/meetings/${id}`)).json();
   assert.deepEqual(bundle.todos.map((todo) => todo.task), ['ship']);
   assert.deepEqual(Object.keys(bundle.todos[0]).sort(), Object.keys(db.listTodos('g1')[0]).sort());
-  assert.deepEqual(bundle.neighbors, { older: { id: older, started_at: db.getMeeting(older).started_at }, newer: null });
+  assert.deepEqual(bundle.neighbors, { older: { id: older, started_at: db.getMeeting(older).started_at, title: null }, newer: null });
   assert.equal(bundle.utterances.length, 1);
   assert.equal(bundle.retry.eligible, false);
   assert.equal(bundle.regenerate.eligible, true);
@@ -118,7 +118,7 @@ test('campaign detail lists unassigned meetings beyond the recent window', async
   const call = await serve(t, db);
   const body = await (await call('GET', `/campaigns/${campaign}`)).json();
   assert.deepEqual(body.unassigned.map((m) => m.id), [old]);
-  assert.deepEqual(Object.keys(body.unassigned[0]).sort(), ['channel_name', 'id', 'started_at', 'status', 'tldr']);
+  assert.deepEqual(Object.keys(body.unassigned[0]).sort(), ['channel_name', 'id', 'started_at', 'status', 'title', 'tldr']);
   assert.equal('sections' in body, false);
 });
 

@@ -36,9 +36,10 @@ test('meetingNeighbors skips hidden meetings and stays in the guild', () => {
   const failed = meeting(db, { status: 'transcription_failed', utterances: 0 });
   const b = meeting(db);
   const c = meeting(db, { startedAt: '2026-01-05T00:00:00Z' });
+  db.saveSummary(c, { title: 'Launch plan' }, [], 'test:m');
   assert.deepEqual(db.meetingNeighbors(db.getMeeting(b)), {
-    older: { id: failed, started_at: '2026-01-01T00:00:00Z' },
-    newer: { id: c, started_at: '2026-01-05T00:00:00Z' },
+    older: { id: failed, started_at: '2026-01-01T00:00:00Z', title: null },
+    newer: { id: c, started_at: '2026-01-05T00:00:00Z', title: 'Launch plan' },
   });
   assert.deepEqual(db.meetingNeighbors(db.getMeeting(a)).older, null);
   assert.deepEqual(db.meetingNeighbors(db.getMeeting(c)).newer, null);
@@ -87,8 +88,8 @@ test('stats aggregates tolerate malformed talk-time JSON', () => {
   db.sql.prepare(`UPDATE summaries SET talktime_json = '{oops' WHERE meeting_id = ?`).run(bad);
   assert.equal(db.guildStats('g').totalTalkMs, 4000);
   assert.deepEqual(db.talkTimeLeaderboard('g'), [
-    { displayName: 'Al', ms: 3000, words: 5, meetings: 1 },
-    { displayName: 'Unknown', ms: 1000, words: 0, meetings: 1 },
+    { userId: null, displayName: 'Al', ms: 3000, words: 5, meetings: 1 },
+    { userId: null, displayName: 'Unknown', ms: 1000, words: 0, meetings: 1 },
   ]);
 });
 

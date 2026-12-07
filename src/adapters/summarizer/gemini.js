@@ -20,6 +20,7 @@ const BLOCKED_FINISH = new Set(['SAFETY', 'RECITATION', 'LANGUAGE', 'BLOCKLIST',
 export const NOTES_SCHEMA = {
   type: SchemaType.OBJECT,
   properties: {
+    title: { type: SchemaType.STRING },
     tldr: { type: SchemaType.STRING },
     topics: {
       type: SchemaType.ARRAY,
@@ -46,7 +47,7 @@ export const NOTES_SCHEMA = {
       },
     },
   },
-  required: ['tldr', 'topics', 'decisions', 'openQuestions', 'actionItems'],
+  required: ['title', 'tldr', 'topics', 'decisions', 'openQuestions', 'actionItems'],
 };
 
 // Kept under its original name for existing callers/tests.

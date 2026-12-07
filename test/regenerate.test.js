@@ -18,7 +18,7 @@ function seedDone({ provider = 'fake' } = {}) {
     actionItems: [{ assignee: 'Alice', task: 'do thing' }, { assignee: 'Bob', task: 'stale task' }] };
   db.saveSummary(id, old, [], 'old:model');
   db.seedTodos(id, 'g1', old.actionItems, '2026-11-01T10:00:00Z');
-  for (const t of db.listTodos('g1')) db.setTodoDone(t.id, true);
+  db.setTodoDone(db.listTodos('g1').find((t) => t.task === 'do thing').id, true);
   db.setMeetingStatus(id, 'done', '2026-11-01T11:00:00Z');
   db.sql.prepare(`INSERT INTO guild_config (guild_id, summarizer_provider) VALUES ('g1', ?)`).run(provider);
   return { db, id };
@@ -40,7 +40,7 @@ test('regeneratePlan: only completed meetings with a transcript are eligible', (
   assert.equal(regeneratePlan(db, 9999).ok, false);
 });
 
-test('regenerateSummary replaces notes and todos, keeping done state for surviving items', async () => {
+test('regenerateSummary replaces notes and untouched todos, keeping ticked-off items', async () => {
   const { db, id } = seedDone();
   const result = await regenerateSummary(db, id);
   assert.equal(result.ok, true);
@@ -52,7 +52,7 @@ test('regenerateSummary replaces notes and todos, keeping done state for survivi
 
   const todos = db.listTodos('g1');
   assert.deepEqual(todos.map((t) => [t.assignee, t.task, t.done]), [['Alice', 'do thing', 1]],
-    'stale item dropped; surviving item stays checked');
+    'untouched stale item dropped; the ticked-off item stays checked and is not seeded twice');
   assert.equal(todos[0].created_at, '2026-11-01T10:00:00Z');
 });
 

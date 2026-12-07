@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../../api.js';
 import { useIsAdmin } from '../../AuthContext.jsx';
 import { Icon } from '../ui.jsx';
-import { fmtDateLong, fmtTime } from '../../lib/format.js';
+import { fmtDateShort, fmtTime, meetingTitle } from '../../lib/format.js';
 import { useDismissable } from '../../hooks/useDismissable.js';
 import { useSingleFlight } from '../../hooks/useSingleFlight.js';
 
@@ -53,8 +53,8 @@ function MergePicker({ candidates, sources, busy, err, onToggle, onCancel, onMer
         {others.map((m) => (
           <label key={m.id} className="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-surface-2 cursor-pointer text-sm">
             <input type="checkbox" className="pcheck h-4 w-4" checked={sources.has(m.id)} onChange={() => onToggle(m.id)} disabled={busy} />
-            <span className="text-ink truncate">{fmtDateLong(m.started_at)}</span>
-            <span className="text-muted text-xs ml-auto shrink-0">{fmtTime(m.started_at)}</span>
+            <span className="text-ink truncate">{meetingTitle(m)}</span>
+            <span className="text-muted text-xs ml-auto shrink-0">{m.title ? fmtDateShort(m.started_at) : fmtTime(m.started_at)}</span>
           </label>
         ))}
       </div>

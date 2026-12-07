@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyNotes, normalizeNotes, SUMMARY_PROMPT } from '../src/adapters/summarizer/notes.js';
 import { FakeSummarizer } from '../src/adapters/summarizer/fake.js';
-import { parseGeminiNotes } from '../src/adapters/summarizer/gemini.js';
+import { NOTES_SCHEMA, parseGeminiNotes } from '../src/adapters/summarizer/gemini.js';
 import { getSummarizer } from '../src/adapters/summarizer/index.js';
 
 test('normalizeNotes fills missing fields from empty shape', () => {
@@ -10,6 +10,23 @@ test('normalizeNotes fills missing fields from empty shape', () => {
   assert.equal(n.tldr, 'x');
   assert.deepEqual(n.topics, []);
   assert.deepEqual(n.actionItems, []);
+});
+
+test('normalizeNotes keeps a trimmed title and defaults it to empty', () => {
+  assert.equal(normalizeNotes({ title: '  Launch plan  ' }).title, 'Launch plan');
+  assert.equal(normalizeNotes({ tldr: 'x' }).title, '');
+  assert.equal(normalizeNotes({ title: 42 }).title, '');
+  assert.equal(normalizeNotes({ title: 'Launch\n plan' }).title, 'Launch plan'); // one heading line
+  assert.equal(normalizeNotes({ title: '🎲'.repeat(150) }).title, '🎲'.repeat(100)); // capped, pairs kept whole
+});
+
+test('the structured-output schema asks Gemini and Ollama for a title', () => {
+  assert.equal(NOTES_SCHEMA.properties.title.type, 'string');
+  assert.ok(NOTES_SCHEMA.required.includes('title'));
+});
+
+test('SUMMARY_PROMPT asks for a subject title', () => {
+  assert.match(SUMMARY_PROMPT, /"title"/);
 });
 
 test('SUMMARY_PROMPT instructs JSON output with action item assignees', () => {

@@ -68,3 +68,47 @@ export function journalEditConflict(campaign, { journalBase } = {}) {
 export function questionOf(body) {
   return typeof body?.question === 'string' ? body.question.trim() : '';
 }
+
+const TODO_TASK_MAX = 1000;
+const TODO_ASSIGNEES_MAX = 20;
+const TODO_NAME_MAX = 100;
+export const TODO_MERGE_MAX = 100;
+
+const isShortText = (value, max) => typeof value === 'string' && value.length <= max;
+
+// One assignee of an action-item edit: { userId } for a known person (with
+// the name shown for it, used when the server knows none) or { name } for
+// free text.
+function assigneeInput(a) {
+  if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
+  const name = isShortText(a.name, TODO_NAME_MAX) ? { name: a.name } : null;
+  if (a.userId === undefined) return name;
+  if (!isShortText(a.userId, TODO_NAME_MAX) || !a.userId) return null;
+  return { userId: a.userId, ...name };
+}
+
+/**
+ * The edit an action-item PATCH asks for: { patch } with any of done, task and
+ * assignees, or { error } when the body is not a valid edit.
+ */
+export function todoPatchOf(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: 'Send the changes as a JSON object.' };
+  const patch = {};
+  if ('done' in body) {
+    if (typeof body.done !== 'boolean') return { error: 'done must be true or false.' };
+    patch.done = body.done;
+  }
+  if ('task' in body) {
+    if (!isShortText(body.task, TODO_TASK_MAX)) return { error: `Task must be text of at most ${TODO_TASK_MAX} characters.` };
+    patch.task = body.task;
+  }
+  if ('assignees' in body) {
+    const list = Array.isArray(body.assignees) ? body.assignees.map(assigneeInput) : null;
+    if (!list || list.length > TODO_ASSIGNEES_MAX || list.includes(null)) {
+      return { error: `assignees must be a list of up to ${TODO_ASSIGNEES_MAX} people, each { userId } or { name }.` };
+    }
+    patch.assignees = list;
+  }
+  if (Object.keys(patch).length === 0) return { error: 'Nothing to change: send done, task or assignees.' };
+  return { patch };
+}

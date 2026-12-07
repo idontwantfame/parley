@@ -73,6 +73,8 @@ function combineNotes(parts, tldr) {
     topics.get(key).points.push(...points);
   }
   return {
+    // Each part names its own stretch of the meeting; the opening one is kept.
+    title: parts.find((part) => part.title)?.title ?? '',
     tldr,
     topics: [...topics.values()].map(({ title, points }) => ({ title, points: uniqueBy(points, noteKey) })),
     decisions: uniqueBy(parts.flatMap((part) => part.decisions), noteKey),

@@ -63,7 +63,7 @@ export function mountCampaignRoutes(r, { db, liveClient }) {
     const c = getCampaignOr404(req, res);
     if (!c) return;
     const sessions = db.listCampaignSessions(c.id).map(({ notes, ...m }) => ({
-      ...m, tldr: notes?.tldr ?? null, has_summary: !!notes,
+      ...m, title: notes?.title || null, tldr: notes?.tldr ?? null, has_summary: !!notes,
     }));
     // The guild's most recent meetings outside any campaign, for "Add sessions".
     const unassigned = db.listUnassignedMeetings(c.guild_id, UNASSIGNED_LIMIT);

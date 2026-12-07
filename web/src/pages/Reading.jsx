@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, Link, useLocation } from 'react-router-dom';
 import { api } from '../api.js';
 import { useIsAdmin } from '../AuthContext.jsx';
 import { ProgressText } from '../components/Live.jsx';
 import { Avatar, AvatarStack, Icon, Empty, TalkBar } from '../components/ui.jsx';
-import { fmtDateLong, fmtTime, fmtDuration, fmtMs, colorOf } from '../lib/format.js';
+import { fmtDateLong, fmtTime, fmtDuration, fmtMs, colorOf, meetingTitle } from '../lib/format.js';
 import Markdown from '../components/LazyMarkdown.jsx';
 import MeetingActions from '../components/meeting/MeetingActions.jsx';
 import RecordingTranscript from '../components/meeting/RecordingTranscript.jsx';
@@ -78,15 +78,15 @@ function RetryBanner({ meeting, retry, outcome, onStarted }) {
 }
 
 /* ── action item (in-note, checkable) ─────────────────────────────────── */
-function ActionItem({ item, todo, onToggle }) {
+function ActionItem({ todo, onToggle }) {
   const isAdmin = useIsAdmin();
-  const [done, setDone] = useState(Boolean(todo?.done));
+  const [done, setDone] = useState(Boolean(todo.done));
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
-  useEffect(() => { if (todo) setDone(Boolean(todo.done)); }, [todo]);
+  useEffect(() => { setDone(Boolean(todo.done)); }, [todo]);
 
   async function change() {
-    if (!todo || busy) return;
+    if (busy) return;
     const next = !done;
     setDone(next); setBusy(true); setErr(null);
     try { await api.setTodoDone(todo.id, next); onToggle?.(); }
@@ -99,16 +99,16 @@ function ActionItem({ item, todo, onToggle }) {
 
   return (
     <li className="flex items-start gap-3 group">
-      <input type="checkbox" checked={done} onChange={change} disabled={!todo || busy || !isAdmin}
-        title={isAdmin ? undefined : 'Only admins can edit action items.'} className="pcheck mt-0.5" aria-label={item.task} />
+      <input type="checkbox" checked={done} onChange={change} disabled={busy || !isAdmin}
+        title={isAdmin ? undefined : 'Only admins can edit action items.'} className="pcheck mt-0.5" aria-label={todo.task} />
       <div className="min-w-0">
-        <span className={`text-[14.5px] leading-relaxed ${done ? 'line-through text-muted' : 'text-ink'}`}>{item.task}</span>
+        <span className={`text-[14.5px] leading-relaxed ${done ? 'line-through text-muted' : 'text-ink'}`}>{todo.task}</span>
         {err && <span className="block text-xs text-error mt-0.5" role="alert">{err}</span>}
-        {item.assignee && (
-          <span className="ml-2 inline-flex items-center gap-1.5 align-middle chip">
-            <Avatar name={item.assignee} size={16} />{item.assignee}
+        {(todo.assignees ?? []).map((a) => (
+          <span key={a.userId ?? `name:${a.name}`} className="ml-2 inline-flex items-center gap-1.5 align-middle chip">
+            <Avatar name={a.name} size={16} />{a.name}
           </span>
-        )}
+        ))}
       </div>
     </li>
   );
@@ -172,12 +172,12 @@ function MeetingNav({ neighbors }) {
       {older ? (
         <Link to={`/meetings/${older.id}`} className="group flex items-center gap-2 text-sm text-muted hover:text-ink no-underline">
           <Icon.Arrow width={16} height={16} className="rotate-180" />
-          <span><span className="block text-[11px] text-faint">Older</span>{fmtDateLong(older.started_at)}</span>
+          <span><span className="block text-[11px] text-faint">Older</span>{meetingTitle(older)}</span>
         </Link>
       ) : <span />}
       {newer ? (
         <Link to={`/meetings/${newer.id}`} className="group flex items-center gap-2 text-sm text-muted hover:text-ink no-underline text-right">
-          <span><span className="block text-[11px] text-faint">Newer</span>{fmtDateLong(newer.started_at)}</span>
+          <span><span className="block text-[11px] text-faint">Newer</span>{meetingTitle(newer)}</span>
           <Icon.Arrow width={16} height={16} />
         </Link>
       ) : <span />}
@@ -398,10 +398,6 @@ function RegenerationProgress({ progress }) {
   );
 }
 
-function findTodo(todos, item) {
-  return todos.find((t) => t.task === item.task && (t.assignee ?? null) === (item.assignee ?? null))
-    ?? todos.find((t) => t.task === item.task) ?? null;
-}
 
 function SharedSpeakerReview({ meetingId, lines, seek, canApprove, onApproved }) {
   const [saving, setSaving] = useState(false);
@@ -458,11 +454,14 @@ function SharedSpeakerReview({ meetingId, lines, seek, canApprove, onApproved })
   );
 }
 
-function Note({ data, onReload }) {
+// `focusLine` (an utterance id) and `focusActions` come from #line-<id> and
+// #action-items links.
+function Note({ data, onReload, focusLine, focusActions }) {
   const { meeting, summary, attendees, utterances, retry } = data;
   const notes = summary?.notes;
   const duration = fmtDuration(meeting.started_at, meeting.ended_at);
-  const todos = data.todos ?? [];
+  // The stored action items, as people edited them, oldest first like the summary.
+  const todos = useMemo(() => [...(data.todos ?? [])].sort((a, b) => a.id - b.id), [data.todos]);
   const { progress, watching, outcome, watchRetry } = useMeetingProgress(meeting, data.progress, onReload);
   const lines = useMemo(() => [...(utterances ?? [])].sort((a, b) => a.start_ms - b.start_ms), [utterances]);
   const playable = data.hasAudio && data.audioOriginMs != null;
@@ -502,9 +501,9 @@ function Note({ data, onReload }) {
               </span>
               {meeting.source === 'import' && <span className="chip">Imported</span>}
             </div>
-            <h1 className="font-display text-[30px] font-extrabold text-ink leading-tight tracking-tight">{fmtDateLong(meeting.started_at)}</h1>
+            <h1 className="font-display text-[30px] font-extrabold text-ink leading-tight tracking-tight">{notes?.title || fmtDateLong(meeting.started_at)}</h1>
             <p className="text-sm text-muted mt-1.5 flex items-center gap-3 flex-wrap">
-              <span className="inline-flex items-center gap-1.5"><Icon.Clock width={14} height={14} />{fmtTime(meeting.started_at)}{duration && ` · ${duration}`}</span>
+              <span className="inline-flex items-center gap-1.5"><Icon.Clock width={14} height={14} />{notes?.title && `${fmtDateLong(meeting.started_at)} · `}{fmtTime(meeting.started_at)}{duration && ` · ${duration}`}</span>
               {attendees?.length > 0 && <span className="inline-flex items-center gap-1.5"><Icon.Users width={14} height={14} />{attendees.length} attendees</span>}
             </p>
           </div>
@@ -598,15 +597,16 @@ function Note({ data, onReload }) {
             </section>
           )}
 
-          {notes.actionItems?.length > 0 && (
-            <section className="mt-9 card p-5">
-              <h2 className="flex items-center gap-2 text-sm font-bold text-ink mb-4">
-                <Icon.CheckSquare width={16} height={16} className="text-primary" /> Action items
-              </h2>
+          {todos.length > 0 && (
+            <section id="action-items" className={`mt-9 card p-5 scroll-mt-24 ${focusActions ? 'ring-2 ring-primary/40' : ''}`}>
+              <div className="flex items-center justify-between gap-3 mb-4">
+                <h2 className="flex items-center gap-2 text-sm font-bold text-ink">
+                  <Icon.CheckSquare width={16} height={16} className="text-primary" /> Action items
+                </h2>
+                {isAdmin && <Link to="/action-items" className="text-xs text-muted hover:text-primary no-underline">Edit in Action items</Link>}
+              </div>
               <ul className="space-y-3">
-                {notes.actionItems.map((item, i) => (
-                  <ActionItem key={`${i}:${item.task}`} item={item} todo={findTodo(todos, item)} onToggle={onReload} />
-                ))}
+                {todos.map((todo) => <ActionItem key={todo.id} todo={todo} onToggle={onReload} />)}
               </ul>
             </section>
           )}
@@ -630,7 +630,7 @@ function Note({ data, onReload }) {
         </section>
       )}
 
-      <RecordingTranscript meetingId={meeting.id} lines={lines} originMs={playable ? data.audioOriginMs : null}
+      <RecordingTranscript meetingId={meeting.id} lines={lines} originMs={playable ? data.audioOriginMs : null} focusLine={focusLine}
         beforeTranscript={needsSpeakerReview ? (seek) => <SharedSpeakerReview meetingId={meeting.id} lines={lines}
           seek={seek} canApprove={isAdmin} onApproved={onReload} /> : undefined} />
       {meeting.guild_id && <AskBox guildId={meeting.guild_id} meetingId={meeting.id} />}
@@ -715,6 +715,17 @@ export default function Reading() {
   const current = useRef(id);
   current.current = id;
 
+  // Deep links: #line-<utteranceId> opens the transcript at that line;
+  // #action-items scrolls to the note's action items once it has loaded.
+  const { hash } = useLocation();
+  const lineMatch = /^#line-(\d+)$/.exec(hash);
+  const focusLine = lineMatch ? Number(lineMatch[1]) : null;
+  const focusActions = hash === '#action-items';
+  const loaded = Boolean(data);
+  useEffect(() => {
+    if (loaded && focusActions) document.getElementById('action-items')?.scrollIntoView({ block: 'start' });
+  }, [loaded, focusActions]);
+
   const reloadMeeting = useCallback(() => {
     const forId = id;
     api.meeting(forId)
@@ -745,7 +756,7 @@ export default function Reading() {
   return (
     <div className="px-6 md:px-8 py-7">
       {reloadError && <p className="max-w-[760px] mx-auto mb-3 text-xs text-error" role="alert">{reloadError}</p>}
-      <Note key={data.meeting.id} data={data} onReload={reloadMeeting} />
+      <Note key={data.meeting.id} data={data} onReload={reloadMeeting} focusLine={focusLine} focusActions={focusActions} />
     </div>
   );
 }

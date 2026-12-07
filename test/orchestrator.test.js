@@ -236,7 +236,7 @@ test('processMeeting re-run swaps the summary and todos atomically, keeping tick
   db.saveSummary(id, { tldr: 'old', topics: [], decisions: [], openQuestions: [], actionItems: [] }, [], 'fake');
   db.seedTodos(id, meeting.guild_id, [{ assignee: 'Alice', task: 'ship it' }, { assignee: 'Bob', task: 'stale task' }]);
   const shipped = db.listTodos(meeting.guild_id).find((t) => t.task === 'ship it');
-  db.sql.prepare('UPDATE todos SET done = 1 WHERE id = ?').run(shipped.id);
+  db.setTodoDone(shipped.id, true);
 
   let summaryWrites = 0;
   const saveSummary = db.saveSummary.bind(db);

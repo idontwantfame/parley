@@ -11,24 +11,56 @@ function parseNotes(json) {
   try { return json ? JSON.parse(json) : null; } catch { return null; }
 }
 
-export function dashboardQueries(sql) {
+/**
+ * @param {import('node:sqlite').DatabaseSync} sql
+ * @param {{ people: (guildId: string) => Array<{ userId: string, name: string }> }} deps
+ *   the guild's Discord members under their current names (todo-queries.js)
+ */
+export function dashboardQueries(sql, { people }) {
+  // meeting id → (name heard in that meeting → user id), for every name an
+  // attendee had there: the captured display name and any rename.
+  function attendeeIdsByName(guildId) {
+    const rows = sql.prepare(
+      `SELECT a.meeting_id, a.user_id, a.display_name, n.display_name AS renamed
+         FROM attendees a JOIN meetings m ON m.id = a.meeting_id
+         LEFT JOIN speaker_names n ON n.guild_id = m.guild_id AND n.user_id = a.user_id
+        WHERE m.guild_id = ?`
+    ).all(guildId);
+    const by = new Map();
+    for (const r of rows) {
+      const names = by.get(r.meeting_id) || new Map();
+      for (const name of [r.display_name, r.renamed]) if (name) names.set(name, r.user_id);
+      by.set(r.meeting_id, names);
+    }
+    return by;
+  }
+
   // Per-person talk-time and the overall total from one pass over the stored
   // talktime JSON (measured faster than SQLite json_each for these small
-  // arrays). Malformed rows are skipped.
+  // arrays). Malformed rows are skipped. Talk-time rows carry display names
+  // only: each resolves through its own meeting's attendees, so a renamed
+  // member stays one person, shown under their current name. Imported and
+  // shared-mic voices have per-meeting ids, so they still group by name.
   function talkTime(guildId) {
     const rows = sql.prepare(
-      `SELECT s.talktime_json FROM summaries s JOIN meetings m ON m.id = s.meeting_id WHERE m.guild_id = ?`
+      `SELECT s.meeting_id, s.talktime_json FROM summaries s JOIN meetings m ON m.id = s.meeting_id WHERE m.guild_id = ?`
     ).all(guildId);
-    const by = new Map(); // name -> { displayName, ms, words, meetings }
+    const current = new Map(people(guildId).map((p) => [p.userId, p.name]));
+    const idsByMeeting = attendeeIdsByName(guildId);
+    const by = new Map(); // userId or name:<name> -> { userId, displayName, ms, words, meetings }
     let totalMs = 0;
     for (const row of rows) {
       let parsed;
       try { parsed = JSON.parse(row.talktime_json); } catch { continue; }
       if (!Array.isArray(parsed)) continue;
+      const idByName = idsByMeeting.get(row.meeting_id) || new Map();
       for (const p of parsed) {
         const name = p?.displayName || 'Unknown';
-        const cur = by.get(name) || { displayName: name, ms: 0, words: 0, meetings: 0 };
-        by.set(name, { ...cur, ms: cur.ms + (p?.ms || 0), words: cur.words + (p?.words || 0), meetings: cur.meetings + 1 });
+        const heardId = idByName.get(name);
+        const userId = heardId && current.has(heardId) ? heardId : null;
+        const key = userId ?? `name:${name}`;
+        const cur = by.get(key) || { userId, displayName: current.get(userId) || name, ms: 0, words: 0, meetings: 0 };
+        by.set(key, { ...cur, ms: cur.ms + (p?.ms || 0), words: cur.words + (p?.words || 0), meetings: cur.meetings + 1 });
         totalMs += p?.ms || 0;
       }
     }
@@ -45,18 +77,19 @@ export function dashboardQueries(sql) {
         `SELECT m.*,
             (SELECT COUNT(*) FROM utterances u WHERE u.meeting_id = m.id) AS utterance_count,
             (SELECT COUNT(*) FROM attendees a WHERE a.meeting_id = m.id) AS attendee_count,
-            (SELECT COUNT(*) FROM todos t WHERE t.meeting_id = m.id) AS action_count,
-            (SELECT COUNT(*) FROM todos t WHERE t.meeting_id = m.id AND t.done = 0) AS open_action_count,
+            (SELECT COUNT(*) FROM todos t WHERE t.meeting_id = m.id AND t.deleted_at IS NULL) AS action_count,
+            (SELECT COUNT(*) FROM todos t WHERE t.meeting_id = m.id AND t.done = 0 AND t.deleted_at IS NULL) AS open_action_count,
             s.notes_json, s.talktime_json
          FROM meetings m
          LEFT JOIN summaries s ON s.meeting_id = m.id
          WHERE m.guild_id = ? AND (? IS NULL OR m.id < ?) ORDER BY m.id DESC LIMIT ?`
       ).all(guildId, before, before, limit);
       return rows.map(({ notes_json, talktime_json, ...m }) => {
-        let tldr = null, topic_count = 0, decision_count = 0;
+        let title = null, tldr = null, topic_count = 0, decision_count = 0;
         let talktime = [];
         try { if (notes_json) {
           const n = JSON.parse(notes_json);
+          title = n.title || null;
           tldr = n.tldr ?? null;
           topic_count = Array.isArray(n.topics) ? n.topics.length : 0;
           decision_count = Array.isArray(n.decisions) ? n.decisions.length : 0;
@@ -65,7 +98,7 @@ export function dashboardQueries(sql) {
         const attendee_names = sql.prepare(
           `SELECT display_name FROM attendees WHERE meeting_id = ? ORDER BY display_name`
         ).all(m.id).map((a) => a.display_name);
-        return { ...m, tldr, topic_count, decision_count, talktime, attendee_names,
+        return { ...m, title, tldr, topic_count, decision_count, talktime, attendee_names,
           has_summary: notes_json != null,
           // Failed/stuck meetings the dashboard can offer a retry for. The
           // detail endpoint refines this with a precise plan (audio on disk?).
@@ -77,11 +110,12 @@ export function dashboardQueries(sql) {
     meetingNeighbors(meeting) {
       const pick = (op, order) => {
         const row = sql.prepare(
-          `SELECT m.id, m.started_at FROM meetings m
+          `SELECT m.id, m.started_at, json_extract(s.notes_json, '$.title') AS title
+             FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
             WHERE m.guild_id = ? AND m.id ${op} ? AND ${LISTED_MEETING}
             ORDER BY m.id ${order} LIMIT 1`
         ).get(meeting.guild_id, meeting.id);
-        return row ? { id: row.id, started_at: row.started_at } : null;
+        return row ? { id: row.id, started_at: row.started_at, title: row.title || null } : null;
       };
       return { older: pick('<', 'DESC'), newer: pick('>', 'ASC') };
     },
@@ -93,7 +127,10 @@ export function dashboardQueries(sql) {
            FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
           WHERE m.guild_id = ? AND m.campaign_id IS NULL AND m.status != 'empty'
           ORDER BY m.id DESC LIMIT ?`
-      ).all(guildId, limit).map(({ notes_json, ...m }) => ({ ...m, tldr: parseNotes(notes_json)?.tldr ?? null }));
+      ).all(guildId, limit).map(({ notes_json, ...m }) => {
+        const notes = parseNotes(notes_json);
+        return { ...m, title: notes?.title || null, tldr: notes?.tldr ?? null };
+      });
     },
 
     // Headline numbers for a guild's dashboard. Pass `totalTalkMs` when the
@@ -115,7 +152,7 @@ export function dashboardQueries(sql) {
            COUNT(*) AS total,
            SUM(CASE WHEN done = 0 THEN 1 ELSE 0 END) AS open,
            SUM(CASE WHEN done = 1 THEN 1 ELSE 0 END) AS done
-         FROM todos WHERE guild_id = ?`
+         FROM todos WHERE guild_id = ? AND deleted_at IS NULL`
       ).get(guildId) || {};
       const people = sql.prepare(
         `SELECT COUNT(DISTINCT user_id) AS c FROM attendees a JOIN meetings m ON m.id = a.meeting_id WHERE m.guild_id = ?`

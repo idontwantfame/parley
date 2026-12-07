@@ -214,7 +214,7 @@ function Sessions({ sessions, unassigned, campaignId, isAdmin, onChange }) {
             <span className="shrink-0 w-9 h-9 grid place-items-center rounded-sm bg-surface-2 text-xs font-bold text-ink">{s.number}</span>
             <Link to={`/meetings/${s.id}`} className="min-w-0 flex-1 no-underline">
               <p className="text-sm font-semibold text-ink">
-                {fmtDateShort(s.started_at)}
+                {fmtDateShort(s.started_at)}{s.title ? ` · ${s.title}` : ''}
                 {!s.journaled_at && s.status === 'done' && <span className="ml-2 text-[11px] font-medium text-primary">not in journal</span>}
                 {s.status !== 'done' && <span className="ml-2 text-[11px] font-medium text-muted">{s.status.replace('_', ' ')}</span>}
               </p>
@@ -233,7 +233,7 @@ function Sessions({ sessions, unassigned, campaignId, isAdmin, onChange }) {
         <div className="flex gap-2 mt-3">
           <select className="input flex-1 min-w-0 !py-1.5 text-sm" value={adding} onChange={(e) => setAdding(e.target.value)} aria-label="Add a recording">
             <option value="">Add an existing recording…</option>
-            {unassigned.map((m) => <option key={m.id} value={m.id}>{fmtDateShort(m.started_at)} · {m.channel_name}{m.tldr ? ` — ${m.tldr.slice(0, 60)}` : ''}</option>)}
+            {unassigned.map((m) => <option key={m.id} value={m.id}>{fmtDateShort(m.started_at)} · {m.channel_name}{m.title || m.tldr ? ` — ${(m.title || m.tldr).slice(0, 60)}` : ''}</option>)}
           </select>
           <button className="btn btn-ghost !py-1.5" disabled={!adding} onClick={() => { move(Number(adding), campaignId); setAdding(''); }}>Add</button>
         </div>

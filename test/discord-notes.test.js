@@ -159,6 +159,28 @@ test('topics without points and oversized lines remain deliverable', () => {
   assert.equal(parts.join('').split('Z').length - 1, 2400);
 });
 
+test('renderNotes heads the post with the title and keeps channel and date below it', () => {
+  const meta = { channelName: 'general', date: '2026-06-04T10:00:00Z' };
+  const titled = renderNotes({ ...notes, title: 'Launch plan' }, talktime, meta);
+  const untitled = renderNotes(notes, talktime, meta);
+  const header = untitled.split('\n')[0];
+  assert.match(header, /^# 📝 Meeting Notes — general · /);
+  assert.ok(titled.startsWith(`# 📝 Launch plan\n_${header.slice('# 📝 '.length)}_\n`), titled.split('\n', 2).join('\n'));
+});
+
+test('a post that links to the full notes keeps the title and TL;DR only', () => {
+  const full = { ...notes, title: 'Launch plan' };
+  assert.deepEqual(postedNotes(full, 'https://parley.example/meetings/7'), { title: 'Launch plan', tldr: notes.tldr });
+  assert.equal(postedNotes(full, null), full);
+});
+
+test('notes thread names lead with the title and keep the date', () => {
+  assert.equal(notesThreadName('general', '2026-06-04T10:00:00Z', 'Launch plan'), 'Launch plan · 2026-06-04');
+  const long = notesThreadName('general', '2026-06-04T10:00:00Z', 'x'.repeat(200));
+  assert.equal(long.length, 100);
+  assert.match(long, /x… · 2026-06-04$/);
+});
+
 test('chunk splits text under the limit on newlines', () => {
   const parts = chunk('a\nb\nc', 3);
   assert.ok(parts.every((p) => p.length <= 3));
@@ -190,7 +212,7 @@ test('chunk leaves short text as a single piece', () => {
   assert.deepEqual(chunk('short', 1900), ['short']);
 });
 
-import { notesThreadName } from '../src/delivery/post.js';
+import { notesThreadName, postedNotes } from '../src/delivery/post.js';
 
 test('notes thread names never exceed Discord\'s 100-character limit', () => {
   const longName = '🎲'.repeat(30) + 'x'.repeat(70); // a 100-char channel name
@@ -203,6 +225,7 @@ test('notes thread names never exceed Discord\'s 100-character limit', () => {
 
 test('short notes thread names are unchanged', () => {
   assert.equal(notesThreadName('Crew', '2026-10-01T10:00:00Z'), 'Notes — Crew 2026-10-01');
+  assert.equal(notesThreadName('Crew', '2026-10-01T10:00:00Z', ''), 'Notes — Crew 2026-10-01');
 });
 
 test('Discord delivery creates threads with a safe name', async () => {

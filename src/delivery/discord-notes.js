@@ -111,8 +111,11 @@ function sectionsFor(notes, talktime, meta = {}) {
   const lang = language(meta);
   const label = LABELS[lang];
   const date = meetingDate(meta.date, lang);
-  const title = `# 📝 ${label.title} — ${meta.channelName || label.meeting}${date ? ` · ${date}` : ''}`;
-  const sections = [{ heading: title, lines: [] }];
+  const header = `${label.title} — ${meta.channelName || label.meeting}${date ? ` · ${date}` : ''}`;
+  // A titled meeting leads with its subject; channel and date move below it.
+  const sections = [notes.title
+    ? { heading: `# 📝 ${notes.title}`, lines: [`_${header}_`] }
+    : { heading: `# 📝 ${header}`, lines: [] }];
   sections.push({ heading: `## 📌 ${label.summary}`, lines: [notes.tldr || `_${label.none}_`] });
 
   if (notes.topics?.length) {

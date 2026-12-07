@@ -26,7 +26,7 @@ export function meetingExportBasename(meeting) {
 
 export function renderMeetingMarkdown({ meeting, summary, attendees, utterances }) {
   const date = (meeting.started_at || '').slice(0, 10);
-  const lines = [`# ${meeting.channel_name || 'Meeting'} — ${date}`, ''];
+  const lines = [`# ${summary?.notes?.title || meeting.channel_name || 'Meeting'} — ${date}`, ''];
   if (attendees.length) lines.push(`**Attendees:** ${attendees.join(', ')}`, '');
   if (meeting.started_at) lines.push(`**Started:** ${meeting.started_at}`, '');
   if (meeting.ended_at) lines.push(`**Ended:** ${meeting.ended_at}`, '');

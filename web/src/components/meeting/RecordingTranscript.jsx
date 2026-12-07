@@ -1,4 +1,5 @@
-import { memo, useCallback, useDeferredValue, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { api } from '../../api.js';
 import { Avatar, Icon } from '../ui.jsx';
 import { fmtClock, colorOf } from '../../lib/format.js';
@@ -50,11 +51,13 @@ function RecordingPlayer({ meetingId, audioRef, onTime }) {
   );
 }
 
-const TranscriptLine = memo(function TranscriptLine({ u, label, active, onSeek }) {
+// `focused` marks the line a #line-<id> link points at.
+const TranscriptLine = memo(function TranscriptLine({ u, label, active, focused, onSeek }) {
   // The whole line seeks, unless the click was the end of a text selection.
   const seekFromRow = onSeek ? () => { if (window.getSelection()?.isCollapsed !== false) onSeek(u); } : undefined;
   return (
-    <div className={`flex items-start gap-3 rounded-sm -mx-2 px-2 py-1 transition-colors ${active ? 'bg-primary-soft' : ''} ${onSeek ? 'cursor-pointer hover:bg-surface-2' : ''}`}
+    <div id={u.id != null ? `line-${u.id}` : undefined}
+      className={`flex items-start gap-3 rounded-sm -mx-2 px-2 py-1 scroll-mt-24 transition-colors ${active || focused ? 'bg-primary-soft' : ''} ${focused ? 'ring-2 ring-primary/40' : ''} ${onSeek ? 'cursor-pointer hover:bg-surface-2' : ''}`}
       onClick={seekFromRow} aria-current={active ? 'true' : undefined}>
       <Avatar name={u.display_name} size={28} />
       <div className="min-w-0">
@@ -63,6 +66,9 @@ const TranscriptLine = memo(function TranscriptLine({ u, label, active, onSeek }
           {onSeek ? (
             <button type="button" onClick={(e) => { e.stopPropagation(); onSeek(u); }}
               className="text-[11px] text-primary tabular-nums hover:underline" aria-label={`Play from ${label}`}>{label}</button>
+          ) : u.id != null ? (
+            <Link to={{ hash: `line-${u.id}` }} replace title="Link to this line"
+              className="text-[11px] text-faint tabular-nums hover:text-primary no-underline">{label}</Link>
           ) : <span className="text-[11px] text-faint tabular-nums">{label}</span>}
         </div>
         <p className="text-[14px] text-ink-2 leading-relaxed mt-0.5">{u.text}</p>
@@ -72,9 +78,10 @@ const TranscriptLine = memo(function TranscriptLine({ u, label, active, onSeek }
 });
 
 // How many of `filtered` to render: a page at a time, reset by a new search,
-// and always far enough to include the line being played (playback or the
-// player's scrubber can move past what's on screen).
-function useRenderLimit(filtered, query, activeId) {
+// and always far enough to include the lines in `keepIds`: the one being
+// played (playback or the player's scrubber can move past what's on screen)
+// and the one a #line-<id> link points at.
+function useRenderLimit(filtered, query, keepIds) {
   const [limit, setLimit] = useState(TRANSCRIPT_PAGE);
   const [limitQuery, setLimitQuery] = useState(query);
   const indexById = useMemo(() => new Map(filtered.map((u, i) => [u.id, i])), [filtered]);
@@ -84,8 +91,8 @@ function useRenderLimit(filtered, query, activeId) {
     current = TRANSCRIPT_PAGE;
     setLimit(current);
   }
-  const activeIdx = activeId == null ? -1 : (indexById.get(activeId) ?? -1);
-  const needed = Math.ceil((activeIdx + 1) / TRANSCRIPT_PAGE) * TRANSCRIPT_PAGE;
+  const lastIdx = Math.max(-1, ...keepIds.map((id) => (id == null ? -1 : (indexById.get(id) ?? -1))));
+  const needed = Math.ceil((lastIdx + 1) / TRANSCRIPT_PAGE) * TRANSCRIPT_PAGE;
   if (needed > current) setLimit(needed);
   const showMore = useCallback(() => setLimit((n) => n + TRANSCRIPT_PAGE), []);
   const showAll = useCallback(() => setLimit(Infinity), []);
@@ -94,9 +101,16 @@ function useRenderLimit(filtered, query, activeId) {
 
 // `lines` are sorted by start; times are shown from `baseMs` (the recording's
 // start when there is one, else the first line), not as raw epoch values.
-function Transcript({ lines, baseMs, activeId = null, onSeek = null }) {
-  const [open, setOpen] = useState(false);
+// `focusLine` is the utterance id from a #line-<id> link: the transcript
+// opens with no filter, scrolls that line into view and highlights it.
+function Transcript({ lines, baseMs, activeId = null, onSeek = null, focusLine = null }) {
+  const [open, setOpen] = useState(focusLine != null);
   const [q, setQ] = useState('');
+  useEffect(() => {
+    if (focusLine == null) return;
+    setOpen(true);
+    setQ('');
+  }, [focusLine]);
   // Filtering a multi-hour transcript on every keystroke is expensive; let the
   // input stay responsive and filter against the deferred query.
   const deferredQ = useDeferredValue(q);
@@ -104,7 +118,17 @@ function Transcript({ lines, baseMs, activeId = null, onSeek = null }) {
     const needle = deferredQ.trim().toLowerCase();
     return needle ? lines.filter((u) => u.text.toLowerCase().includes(needle)) : lines;
   }, [lines, deferredQ]);
-  const { limit, showMore, showAll } = useRenderLimit(filtered, deferredQ, activeId);
+  const { limit, showMore, showAll } = useRenderLimit(filtered, deferredQ, [activeId, focusLine]);
+  // Scroll to a linked line once: a reload of the meeting (ticking an action
+  // item, a progress poll) must not pull the page back to it.
+  const scrolledTo = useRef(null);
+  useEffect(() => {
+    if (!open || focusLine == null || scrolledTo.current === focusLine) return;
+    const line = document.getElementById(`line-${focusLine}`);
+    if (!line) return;
+    line.scrollIntoView({ block: 'center' });
+    scrolledTo.current = focusLine;
+  }, [open, focusLine, lines]);
   if (!lines.length) return null;
 
   const shown = filtered.length > limit ? filtered.slice(0, limit) : filtered;
@@ -127,7 +151,7 @@ function Transcript({ lines, baseMs, activeId = null, onSeek = null }) {
           {filtered.length === 0 && <p className="text-sm text-muted">No lines match "{q}".</p>}
           {shown.map((u, i) => (
             <TranscriptLine key={u.id ?? i} u={u} label={fmtClock(u.start_ms - baseMs)}
-              active={u.id === activeId} onSeek={onSeek} />
+              active={u.id === activeId} focused={u.id === focusLine} onSeek={onSeek} />
           ))}
           {remaining > 0 && (
             <div className="flex flex-wrap items-center gap-2 pt-2">
@@ -149,7 +173,7 @@ function Transcript({ lines, baseMs, activeId = null, onSeek = null }) {
  * and the transcript. The playing line lives here, not in the note, so a new
  * line re-renders only this part of the page.
  */
-export default function RecordingTranscript({ meetingId, lines, originMs = null, beforeTranscript }) {
+export default function RecordingTranscript({ meetingId, lines, originMs = null, beforeTranscript, focusLine = null }) {
   const playable = originMs != null;
   const { audioRef, activeId, onTime, seek } = useRecordingSync(lines, originMs);
   return (
@@ -157,7 +181,7 @@ export default function RecordingTranscript({ meetingId, lines, originMs = null,
       {playable && <RecordingPlayer meetingId={meetingId} audioRef={audioRef} onTime={onTime} />}
       {beforeTranscript?.(playable ? seek : null)}
       <Transcript lines={lines} baseMs={playable ? originMs : (lines[0]?.start_ms ?? 0)}
-        activeId={playable ? activeId : null} onSeek={playable ? seek : null} />
+        activeId={playable ? activeId : null} onSeek={playable ? seek : null} focusLine={focusLine} />
     </>
   );
 }

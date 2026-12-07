@@ -1,9 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { dashboardQueries } from './dashboard-queries.js';
+import { migrateEditableTodos, todoQueries } from './todo-queries.js';
 
-// Upper bounds for dashboard lists (newest first), so one request can never
-// load an entire guild's history.
-const TODO_LIST_LIMIT = 1000;
 // Utterance rows with per-guild speaker renames applied (append WHERE/ORDER).
 const GUILD_SPEAKER = (column) => `${column} NOT LIKE 'import-%' AND ${column} NOT LIKE 'shared-%'`;
 const NAMED_UTTERANCES = `SELECT u.id, u.meeting_id, u.user_id, COALESCE(n.display_name, u.display_name) AS display_name,
@@ -72,8 +70,17 @@ CREATE TABLE IF NOT EXISTS todos (
   assignee TEXT,
   task TEXT NOT NULL,
   done INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  source_task TEXT,
+  touched INTEGER NOT NULL DEFAULT 0,
+  deleted_at TEXT
 );
+CREATE TABLE IF NOT EXISTS todo_assignees (
+  todo_id INTEGER NOT NULL,
+  user_id TEXT,
+  display_name TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS todo_assignees_todo ON todo_assignees(todo_id);
 -- seedTodos requires a meeting ID. SQLite intentionally treats NULL meeting IDs
 -- as distinct, so this only deduplicates tasks that belong to a meeting.
 CREATE UNIQUE INDEX IF NOT EXISTS todos_dedup ON todos(meeting_id, COALESCE(assignee, ''), task);
@@ -187,8 +194,28 @@ export function openDb(path) {
   if (!summaryCols.some((c) => c.name === 'timings_json')) {
     sql.exec(`ALTER TABLE summaries ADD COLUMN timings_json TEXT`);
   }
+  migrateEditableTodos(sql);
 
-  return {
+  // Run fn inside a transaction, or inline when tx() already opened one.
+  // (DatabaseSync.isTransaction needs a newer Node than engines allows.)
+  let txDepth = 0;
+  function tx(fn) {
+    if (txDepth > 0) return fn();
+    sql.exec('BEGIN');
+    txDepth += 1;
+    try {
+      const out = fn();
+      sql.exec('COMMIT');
+      return out;
+    } catch (e) {
+      try { sql.exec('ROLLBACK'); } catch { /* SQLite may have auto-rolled back */ }
+      throw e;
+    } finally {
+      txDepth -= 1;
+    }
+  }
+
+  const db = {
     sql,
     createMeeting({ guildId, channelId, channelName, startedAt }) {
       // A voice channel linked to a campaign files every recording there into it.
@@ -252,6 +279,7 @@ export function openDb(path) {
         sql.prepare(`DELETE FROM utterances WHERE meeting_id = ?`).run(id);
         sql.prepare(`DELETE FROM attendees WHERE meeting_id = ?`).run(id);
         sql.prepare(`DELETE FROM summaries WHERE meeting_id = ?`).run(id);
+        sql.prepare(`DELETE FROM todo_assignees WHERE todo_id IN (SELECT id FROM todos WHERE meeting_id = ?)`).run(id);
         sql.prepare(`DELETE FROM todos WHERE meeting_id = ?`).run(id);
         // An import's speakers exist only in that recording; drop their renames.
         sql.prepare(`DELETE FROM speaker_names WHERE user_id LIKE ?`).run(`import-${Number(id)}-%`);
@@ -263,8 +291,10 @@ export function openDb(path) {
       }
     },
     // Move all utterances + attendees from sourceIds into targetId, then delete
-    // the source meetings (and their summaries/todos). Re-summarizing the merged
-    // transcript is the caller's job. Returns the ids actually merged.
+    // the source meetings and their summaries. Todos a person touched move to
+    // the target (one that would duplicate a target todo is dropped); untouched
+    // ones are deleted. Re-summarizing the merged transcript is the caller's
+    // job. Returns the ids actually merged.
     mergeMeetings(targetId, sourceIds) {
       const sources = (sourceIds || []).map(Number).filter((s) => s && s !== targetId);
       if (sources.length === 0) return [];
@@ -286,6 +316,10 @@ export function openDb(path) {
         ).run(targetId, ...sources);
         sql.prepare(`DELETE FROM attendees WHERE meeting_id IN (${placeholders})`).run(...sources);
         sql.prepare(`DELETE FROM summaries WHERE meeting_id IN (${placeholders})`).run(...sources);
+        sql.prepare(`UPDATE OR IGNORE todos SET meeting_id = ? WHERE touched = 1 AND meeting_id IN (${placeholders})`)
+          .run(targetId, ...sources);
+        sql.prepare(`DELETE FROM todo_assignees WHERE todo_id IN (SELECT id FROM todos WHERE meeting_id IN (${placeholders}))`)
+          .run(...sources);
         sql.prepare(`DELETE FROM todos WHERE meeting_id IN (${placeholders})`).run(...sources);
         sql.prepare(`DELETE FROM meetings WHERE id IN (${placeholders})`).run(...sources);
         sql.exec('COMMIT');
@@ -295,39 +329,22 @@ export function openDb(path) {
       }
       return sources;
     },
-    // Drop a meeting's existing summary + auto-seeded todos (before re-summarizing on merge).
+    // Drop a meeting's summary before re-summarizing it. Its todos stay:
+    // replaceAutoTodos decides which ones the new summary replaces.
     clearSummary(meetingId) {
       sql.prepare(`DELETE FROM summaries WHERE meeting_id = ?`).run(meetingId);
-      sql.prepare(`DELETE FROM todos WHERE meeting_id = ?`).run(meetingId);
     },
-    // Atomically swap a meeting's summary + seeded todos for a freshly generated
-    // one. Action items that survive the regeneration (same assignee + task)
-    // keep their done state, so re-running the summary doesn't silently re-open
-    // work people already ticked off. Returns the number of todos seeded.
-    // `timings` (optional) is stored like saveSummary's per-stage timings.
+    // Atomically swap a meeting's summary for a freshly generated one and
+    // replace its untouched auto-seeded todos: replaceAutoTodos keeps every
+    // todo a person checked, edited or deleted, so re-running the summary never
+    // undoes their work. Returns the number of todos seeded. `timings`
+    // (optional) is stored like saveSummary's per-stage timings.
     replaceSummary(meetingId, guildId, notes, talktime, modelUsed, todoCreatedAt, timings = null) {
-      const key = (assignee, task) => `${assignee ?? ''}\u0000${task}`;
-      sql.exec('BEGIN');
-      try {
-        const doneKeys = new Set(
-          sql.prepare(`SELECT assignee, task FROM todos WHERE meeting_id = ? AND done = 1`).all(meetingId)
-            .map((t) => key(t.assignee, t.task))
-        );
+      return tx(() => {
         this.clearSummary(meetingId);
         this.saveSummary(meetingId, notes, talktime, modelUsed, new Date().toISOString(), timings);
-        const n = this.seedTodos(meetingId, guildId, notes.actionItems || [], todoCreatedAt);
-        if (doneKeys.size) {
-          const mark = sql.prepare(`UPDATE todos SET done = 1 WHERE id = ?`);
-          for (const t of sql.prepare(`SELECT id, assignee, task FROM todos WHERE meeting_id = ?`).all(meetingId)) {
-            if (doneKeys.has(key(t.assignee, t.task))) mark.run(t.id);
-          }
-        }
-        sql.exec('COMMIT');
-        return n;
-      } catch (e) {
-        sql.exec('ROLLBACK');
-        throw e;
-      }
+        return this.replaceAutoTodos(meetingId, guildId, notes.actionItems || [], todoCreatedAt);
+      });
     },
     setMeetingStatus(id, status, endedAt = null) {
       // ended_at only fills in when still null: the recording-stop timestamp
@@ -467,8 +484,13 @@ export function openDb(path) {
            WHERE m.guild_id = ? AND utterances_fts MATCH ?
            ORDER BY u.meeting_id DESC, u.id LIMIT 50)
          SELECT u.id, u.meeting_id, u.user_id, COALESCE(n.display_name, u.display_name) AS display_name,
-           u.start_ms, u.end_ms, u.text FROM hits h
+           u.start_ms, u.end_ms, u.text,
+           m.started_at AS meeting_started_at, m.channel_name AS meeting_channel,
+           json_extract(s.notes_json, '$.title') AS meeting_title
+         FROM hits h
          JOIN utterances u ON u.id = h.id
+         JOIN meetings m ON m.id = h.meeting_id
+         LEFT JOIN summaries s ON s.meeting_id = h.meeting_id
          LEFT JOIN speaker_names n ON n.guild_id = ? AND n.user_id = u.user_id
          ORDER BY h.meeting_id DESC, h.id`
       ).all(guildId, safe, guildId);
@@ -491,41 +513,6 @@ export function openDb(path) {
       let timings = null;
       try { if (timings_json) timings = JSON.parse(timings_json); } catch { /* null-safe */ }
       return { ...rest, notes: JSON.parse(notes_json), talktime: JSON.parse(talktime_json), timings };
-    },
-    seedTodos(meetingId, guildId, actionItems, createdAt = new Date().toISOString()) {
-      const stmt = sql.prepare(
-        `INSERT OR IGNORE INTO todos (guild_id, meeting_id, assignee, task, created_at)
-         VALUES (?, ?, ?, ?, ?)`
-      );
-      let n = 0;
-      for (const a of actionItems || []) {
-        if (!a || !a.task) continue;
-        const r = stmt.run(guildId, meetingId, a.assignee ?? null, a.task, createdAt);
-        n += r.changes;
-      }
-      return n;
-    },
-    listTodos(guildId, { open = false, assignee, limit = TODO_LIST_LIMIT } = {}) {
-      const where = ['guild_id = ?'];
-      const args = [guildId];
-      if (open) where.push('done = 0');
-      if (assignee !== undefined) {
-        if (assignee === null) where.push('assignee IS NULL');
-        else { where.push('assignee = ?'); args.push(assignee); }
-      }
-      return sql.prepare(`SELECT * FROM todos WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ?`).all(...args, limit);
-    },
-    listMeetingTodos(meetingId) {
-      return sql.prepare(`SELECT * FROM todos WHERE meeting_id = ? ORDER BY id DESC`).all(meetingId);
-    },
-    listAssignees(guildId) {
-      // NULL sorts first (SQLite), then alphabetical — the dropdown renders NULL as "Unassigned".
-      return sql.prepare(
-        `SELECT DISTINCT assignee FROM todos WHERE guild_id = ? ORDER BY assignee IS NOT NULL, assignee`
-      ).all(guildId);
-    },
-    setTodoDone(id, done) {
-      sql.prepare(`UPDATE todos SET done = ? WHERE id = ?`).run(done ? 1 : 0, id);
     },
     listGuilds() {
       return sql.prepare(
@@ -557,48 +544,6 @@ export function openDb(path) {
       const rows = sql.prepare(`SELECT guild_id, name FROM guilds WHERE name IS NOT NULL`).all();
       return Object.fromEntries(rows.map((r) => [r.guild_id, r.name]));
     },
-    backfillTodos() {
-      // Seed any todos missing from summaries. Use each summary's own created_at
-      // (falling back to the meeting's start) so backfilled todos carry the real
-      // meeting date — not the time the backfill happened to run. Otherwise every
-      // backfilled item collapses onto one day in the Action items view.
-      const rows = sql.prepare(
-        `SELECT s.meeting_id, m.guild_id, s.notes_json,
-                COALESCE(s.created_at, m.started_at) AS created_at
-           FROM summaries s JOIN meetings m ON m.id = s.meeting_id`
-      ).all();
-      let n = 0;
-      for (const row of rows) {
-        const notes = JSON.parse(row.notes_json);
-        n += this.seedTodos(row.meeting_id, row.guild_id, notes.actionItems || [], row.created_at);
-      }
-      // Repair pass: realign any existing todo whose created_at drifted from its
-      // summary date (e.g. seeded by an older backfill that used now()).
-      this.realignTodoDates();
-      return n;
-    },
-
-    // Re-stamp every todo's created_at to its summary's created_at (or the
-    // meeting's started_at). Fixes historical rows that were all seeded with the
-    // backfill run time. Returns the number of rows changed.
-    realignTodoDates() {
-      const r = sql.prepare(
-        `UPDATE todos
-            SET created_at = COALESCE(
-              (SELECT s.created_at FROM summaries s WHERE s.meeting_id = todos.meeting_id),
-              (SELECT m.started_at FROM meetings m WHERE m.id = todos.meeting_id),
-              created_at
-            )
-          WHERE meeting_id IS NOT NULL
-            AND created_at IS NOT (
-              SELECT COALESCE(s.created_at, m.started_at)
-                FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
-               WHERE m.id = todos.meeting_id
-            )`
-      ).run();
-      return r.changes;
-    },
-
     // ── Campaigns ───────────────────────────────────────────────────────────
     // A campaign groups many meetings ("sessions") and owns a living journal
     // the LLM updates after each one. Voice channels link to a campaign so new
@@ -727,6 +672,14 @@ export function openDb(path) {
     },
 
     // Dashboard aggregates (meeting list, neighbours, stats): dashboard-queries.js.
-    ...dashboardQueries(sql),
+    ...dashboardQueries(sql, { people: (guildId) => db.listPeople(guildId) }),
+    // Action items and their assignees: todo-queries.js.
+    ...todoQueries(sql, {
+      tx,
+      attendees: (meetingId) => db.listAttendees(meetingId),
+      speakers: (guildId) => db.listGuildSpeakers(guildId),
+    }),
   };
+  return db;
 }
+

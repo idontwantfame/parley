@@ -42,6 +42,7 @@ Slash commands: /join /leave /summary /history /search /ask /recap /journal /cam
 
 - `DATA_DIR` resolved once in src/config/env.js (`DATA_DIR` env → `/data` if present → cwd). SQLite db + audio/ live under it.
 - Secrets (DISCORD_TOKEN, GEMINI_API_KEY, OPENAI_API_KEY, OPENCODE_API_KEY, OPENROUTER_API_KEY, OLLAMA_URL) live in .env ONLY — /setup never accepts API keys (Discord retains message content). /setup picks provider/model/behavior and validates the needed key exists in env.
-- Summarizer adapters return StructuredNotes { tldr, topics[], decisions[], openQuestions[], actionItems[{assignee,task}] }; action items are rendered grouped per person.
+- Summarizer adapters return StructuredNotes { title, tldr, topics[], decisions[], openQuestions[], actionItems[{assignee,task}] }; action items are rendered grouped per person. `title` may be '' (custom prompts): show the date instead.
+- Action items (todos, src/store/todo-queries.js) are editable: assignee names link to attendees in todo_assignees (src/store/people.js), deletes are soft (deleted_at), and any edit sets `touched`. A re-summarize goes through replaceAutoTodos (replaceSummary does this), which replaces only untouched items — never delete or re-seed a meeting's todos directly.
 - Bot uses minimal gateway intents [Guilds, GuildVoiceStates] — do NOT add MessageContent (privileged; would fail login).
 - PCM filenames are `audio/<meetingId>/<userId>_<startMs>.pcm` (avoids the v1 underscore-in-name parsing bug).

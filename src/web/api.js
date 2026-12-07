@@ -35,6 +35,7 @@ import {
   ADMIN_CONFIG_FIELDS, MEETING_PAGE_MAX, configInputError, intQuery, isSingleQuery, questionOf,
 } from './api-input.js';
 import { mountCampaignRoutes } from './campaign-routes.js';
+import { mountTodoRoutes } from './todo-routes.js';
 import { mountImportRoutes } from './import-routes.js';
 import { mountAuthSettingsRoutes } from './auth-settings-routes.js';
 import { createRegenerationState } from './regeneration-state.js';
@@ -475,12 +476,6 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
     res.json(db.listAssignees(req.params.g));
   });
 
-  r.patch('/todos/:id', requireAdmin, (req, res) => {
-    if (typeof req.body?.done !== 'boolean') return res.status(400).json({ error: 'done must be true or false.' });
-    db.setTodoDone(Number(req.params.id), req.body.done);
-    res.json({ ok: true });
-  });
-
   r.get('/guilds/:g/search', (req, res) => {
     if (!isSingleQuery(req.query.q)) return res.status(400).json({ error: 'Send one search query.' });
     const q = (req.query.q || '').trim();
@@ -768,6 +763,7 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
   });
 
   mountCampaignRoutes(r, { db, liveClient });
+  mountTodoRoutes(r, { db });
   // Sign-in settings (SSO + password login); the server always passes the OIDC
   // service, a bare apiRouter (tests) simply has no such routes.
   if (oidc) mountAuthSettingsRoutes(r, { oidc, users });

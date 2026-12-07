@@ -86,6 +86,12 @@ export const api = {
   todos: (g, { open } = {}) => fetch(`/api/guilds/${seg(g)}/todos${open ? '?open=1' : ''}`).then(json),
   ask: (g, id, question) => fetch(`/api/guilds/${seg(g)}/meetings/${seg(id)}/ask`, jsonBody('POST', { question })).then(json),
   setTodoDone: (id, done) => fetch(`/api/todos/${seg(id)}`, jsonBody('PATCH', { done })).then(json),
+  // patch: any of { done, task, assignees: [{ userId } | { name }] }
+  updateTodo: (id, patch) => fetch(`/api/todos/${seg(id)}`, jsonBody('PATCH', patch)).then(json),
+  deleteTodo: (id) => fetch(`/api/todos/${seg(id)}`, { method: 'DELETE' }).then(json),
+  restoreTodo: (id) => fetch(`/api/todos/${seg(id)}/restore`, { method: 'POST' }).then(json),
+  mergeTodos: (ids) => fetch('/api/todos/merge', jsonBody('POST', { ids })).then(json),
+  people: (g) => fetch(`/api/guilds/${seg(g)}/people`).then(json),
   deleteMeeting: (id) => fetch(`/api/meetings/${seg(id)}`, { method: 'DELETE' }).then(json),
   mergeMeetings: (id, sourceIds) => fetch(`/api/meetings/${seg(id)}/merge`, jsonBody('POST', { sourceIds })).then(json),
   search: (g, q) => fetch(`/api/guilds/${seg(g)}/search?q=${encodeURIComponent(q)}`).then(json),

@@ -19,7 +19,7 @@ test('OllamaSummarizer parses message content JSON', async () => {
 
 test('OllamaSummarizer retries output-length failures with a compact prompt', async () => {
   const requests = [];
-  const notes = { tldr: 'Summary', topics: [], decisions: [], openQuestions: [], actionItems: [] };
+  const notes = { title: '', tldr: 'Summary', topics: [], decisions: [], openQuestions: [], actionItems: [] };
   const s = new OllamaSummarizer('qwen', 'http://x', async (_url, request) => {
     requests.push(JSON.parse(request.body));
     return requests.length === 1
@@ -54,6 +54,7 @@ test('OllamaSummarizer sends every transcript chunk and merges structured notes 
     }
     const finalChunk = body.messages[0].content.includes('LAST');
     const notes = {
+      title: finalChunk ? 'Abschluss' : 'Planungsrunde',
       tldr: 'Teilergebnis',
       topics: [{ title: finalChunk ? ' PLANUNG ' : 'Planung', points: [finalChunk ? 'Abschluss' : 'Auftakt'] }],
       decisions: ['Termin bestätigt'], openQuestions: [],
@@ -65,6 +66,7 @@ test('OllamaSummarizer sends every transcript chunk and merges structured notes 
   assert.deepEqual(await s.summarize(input, {
     summaryLanguage: 'de', summaryPrompt: 'Extract the important facts.',
   }, { onProgress: (event) => progress.push(event) }), {
+    title: 'Planungsrunde', // a long meeting keeps its first part's title
     tldr: [...sentences.slice(0, 7), sentences.at(-1)].join(' '),
     topics: [{ title: 'Planung', points: ['Auftakt', 'Abschluss'] }],
     decisions: ['Termin bestätigt'], openQuestions: [],

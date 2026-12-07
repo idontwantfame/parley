@@ -110,7 +110,7 @@ A fully self-hosted alternative to Otter/Fathom/Fireflies, built for Discord. Au
 ## ✨ Features
 
 - **Per-speaker transcripts, no ML diarization.** Discord delivers a separate audio stream per user, so every utterance is attributed to the right person exactly — not guessed.
-- **Structured AI notes.** TL;DR, topic sections, decisions, open questions, and **action items grouped by the person responsible**, plus per-speaker talk-time stats.
+- **Structured AI notes.** A short title naming what the meeting was about, TL;DR, topic sections, decisions, open questions, and **action items grouped by the person responsible**, plus per-speaker talk-time stats. The title heads the Discord post, the thread name and the dashboard cards; an untitled meeting shows its date.
 - **Full web dashboard.** A local control panel to browse meetings, read notes, work the action-item list, see talk-time analytics, search transcripts, and configure everything. Connect your Discord bot and edit settings right from the browser — no editing files.
 - **Live view.** Watch in-progress recordings from the dashboard — who's in the room, elapsed time, one-click stop — and see the meeting move to a **Processing** state while it's transcribed and summarized, until the notes land.
 - **Pluggable summarizer.** Google Gemini (default, free tier), any OpenAI-compatible endpoint, or fully-offline Ollama — switch per-server with `/setup`, no restart.
@@ -439,8 +439,11 @@ persists across container restarts).
 
 The rest of the dashboard has a Dashboard overview, a **Live view** (in-progress recordings with elapsed time and a one-click stop, plus a Processing card while a stopped meeting is transcribed and summarized), a Meetings browser
 (grid/list), a per-meeting reading view with collapsible transcript and an
-"Ask this meeting" box, an Action items board filterable by person, an Analytics
-page (meetings-per-day, talk-time and word leaderboards), full-text Search, a
+"Ask this meeting" box, an Action items board filterable by person (admins can
+edit, reassign, delete with undo, and merge duplicate items; assignee names are
+linked to the meeting's attendees, so "Dana" and "Dana Reyes" are one person, and
+a re-summarize never undoes an edit), an Analytics
+page (meetings-per-day, talk-time and word leaderboards), full-text Search (each result opens the transcript at that line), a
 Commands reference (every slash command, grouped), and Settings (summarizer
 provider/model picker, in-app API-key editing, transcription provider, languages,
 delivery).
