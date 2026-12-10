@@ -1,8 +1,8 @@
 import { createWriteStream, mkdirSync } from 'node:fs';
-import prism from 'prism-media';
 import { EndBehaviorType } from '@discordjs/voice';
 import { pcmName } from './audio.js';
 import { createGapFiller } from './gap-fill.js';
+import { TolerantOpusDecoder } from './opus-decoder.js';
 
 // A speaking turn's receive stream ends after this much silence.
 export const END_OF_TURN_SILENCE_MS = 1_000;
@@ -126,7 +126,24 @@ export function openTrack({
 // the logic and are unit-tested with fake streams.
 // `onSpeaker(userId, displayName)` fires the first time a member speaks, so the
 // caller can record latecomers who joined after the meeting started.
-const createOpusDecoder = () => new prism.opus.Decoder({ rate: 16000, channels: 1, frameSize: 320 });
+const createOpusDecoder = ({ onCorruptPacket } = {}) => new TolerantOpusDecoder({
+  rate: 16000, channels: 1, frameSize: 320, onCorruptPacket,
+});
+
+// Warn on a turn's first undecodable packet and total them when it ends, so
+// an encryption hiccup is visible without one log line per 20 ms packet.
+function corruptPacketCounter(label, log) {
+  let skipped = 0;
+  return {
+    onCorruptPacket(err) {
+      skipped += 1;
+      if (skipped === 1) log.warn(`[capture] ${label}: skipping undecodable audio (${err.message}); recording continues.`);
+    },
+    report() {
+      if (skipped > 1) log.warn(`[capture] ${label}: skipped ${skipped} undecodable audio packets (~${skipped * 20} ms) in this turn.`);
+    },
+  };
+}
 
 export function attachCapture({
   connection, guild, audioDir, registry, meetingId = null,
@@ -148,10 +165,12 @@ export function attachCapture({
 
       const startMs = now();
       const pcmPath = `${audioDir}/${pcmName(userId, startMs)}`;
+      const label = `meeting ${meetingId ?? audioDir} user ${userId}`;
+      const corrupt = corruptPacketCounter(label, log);
       // Build the decoder BEFORE subscribing, and release the subscription if
       // opening the file throws: an orphaned receive stream would stay in the
       // receiver and swallow this user's later turns.
-      const decoder = createDecoder();
+      const decoder = createDecoder({ onCorruptPacket: corrupt.onCorruptPacket });
       const filler = createGapFiller({ maxFillMs: END_OF_TURN_SILENCE_MS });
       const opusStream = connection.receiver.subscribe(userId, {
         end: { behavior: EndBehaviorType.AfterSilence, duration: END_OF_TURN_SILENCE_MS },
@@ -165,14 +184,14 @@ export function attachCapture({
       }
       let entry = null;
       const track = openTrack({
-        opusStream, decoder, filler, out,
-        label: `meeting ${meetingId ?? audioDir} user ${userId}`,
+        opusStream, decoder, filler, out, label,
         onInputEnd: () => registry.release(userId, entry),
         log,
       });
       entry = registry.begin(userId, member.displayName, startMs, pcmPath, { stop: track.stop });
       tracks.add(track);
       track.closed.then(({ bytesWritten }) => {
+        corrupt.report();
         registry.release(userId, entry);
         if (bytesWritten > 0) registry.record(entry); // an unwritable file isn't a track
         tracks.delete(track);

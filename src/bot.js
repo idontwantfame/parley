@@ -14,8 +14,8 @@ import { getGuildConfig, setGuildConfig } from './store/config.js';
 import { deployCommands, clearGlobalCommands } from './commands/deploy.js';
 import { MeetingManager } from './voice/meeting-manager.js';
 import { TrackRegistry, attachCapture } from './voice/capture.js';
-import { connectToChannel } from './voice/connect.js';
-import { waitForReconnect } from './voice/reconnect.js';
+import { connectToChannel, missingVoicePermission } from './voice/connect.js';
+import { keepConnected, describeDisconnect } from './voice/reconnect.js';
 import { GuildVoiceGate, AUTO_LEAVE_GRACE_MS } from './voice/guild-voice-gate.js';
 import { canDiscardAudio } from './voice/recording-archive.js';
 import { processMeeting } from './pipeline/orchestrator.js';
@@ -168,19 +168,49 @@ export function startBot({ db, audioRoot }) {
     }
   }
 
-  // Recovery for the connection that backs a live meeting. Disconnected can be
-  // a blip/region move or "gone for good": give it a short window to start
-  // reconnecting and a bounded one to reach Ready, else end the meeting rather
-  // than leave it 'recording' with no audio.
+  // Recovery for the connection that backs a live meeting. A meeting is one
+  // continuous recording until /leave, auto-leave or shutdown ends it, so a
+  // drop the library doesn't recover from by itself is answered by rejoining
+  // the channel (keepConnected: backoff, no attempt limit). Speech during the
+  // outage is lost, but the meeting is not split. Only a channel that no longer
+  // exists (deleted, or the bot removed from the server) or that the bot may no
+  // longer join ends it from here.
   function watchConnection(connection, guildId, channelId) {
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
-      const outcome = await waitForReconnect(connection);
+    const key = `${guildId}:${channelId}`;
+    const isLive = () => accepting && manager.connectionOf(guildId, channelId) === connection;
+    const channelJoinable = () => {
+      const channel = client.channels.cache.get(channelId);
+      return Boolean(channel) && !missingVoicePermission(channel);
+    };
+    let recovering = false; // one rejoin loop per connection; a failed rejoin re-enters Disconnected
+    connection.on(VoiceConnectionStatus.Disconnected, async (_oldState, newState) => {
+      if (recovering) return;
+      recovering = true;
+      let outcome = 'ended';
+      let rejoined = false;
+      try {
+        outcome = await keepConnected(connection, {
+          shouldContinue: () => isLive() && channelJoinable(),
+          onRejoin: (attempt) => {
+            rejoined = true;
+            const meetingId = manager.activeInGuild(guildId)?.meetingId;
+            console.warn(attempt === 1
+              ? `[voice] Lost the voice connection for ${key} (${describeDisconnect(newState)}); rejoining to keep meeting #${meetingId} going.`
+              : `[voice] Rejoin attempt ${attempt} for ${key}.`);
+          },
+        });
+      } catch (err) {
+        console.error(`[voice] reconnecting ${key} failed:`, err.message);
+      } finally {
+        recovering = false;
+      }
       if (outcome === 'ready') {
-        debugLog(`[voice] reconnected ${guildId}:${channelId}`);
+        if (rejoined) console.log(`[voice] Rejoined ${key}; the meeting continues.`);
+        else debugLog(`[voice] reconnected ${key}`);
         return;
       }
-      console.warn(`[voice] Disconnected ${guildId}:${channelId} ${outcome === 'gone' ? 'did not start reconnecting' : 'did not get back to Ready'}`);
-      await finalizeLostConnection(guildId, channelId, connection, 'Voice disconnected (no reconnect)');
+      if (!isLive()) return; // ended by /leave, auto-leave or shutdown, which tear down the connection
+      await finalizeLostConnection(guildId, channelId, connection, 'Voice channel is gone or no longer joinable');
       destroyConnection(connection);
     });
     // Safety net: torn down elsewhere (kicked, destroyed) without recovering.
