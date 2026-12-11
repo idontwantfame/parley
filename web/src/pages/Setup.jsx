@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 import Field from '../components/Field.jsx';
+import Switch from '../components/Switch.jsx';
 import { LANGS, SUMMARY_LANGS } from '../lib/languages.js';
 import { useGuild } from '../GuildContext.jsx';
 import { useAuth, useIsAdmin } from '../AuthContext.jsx';
@@ -156,24 +157,6 @@ function VocabularyUpload() {
       {message && <p className="text-xs text-accent" role="status">{message}</p>}
       {error && <p className="text-xs text-error" role="alert">{error} {vocabulary === null && <button className="underline" onClick={load}>Retry</button>}</p>}
     </Card>
-  );
-}
-
-function Switch({ checked, onChange, label, desc, disabled }) {
-  return (
-    <label className="flex items-start justify-between gap-4 cursor-pointer select-none">
-      <span>
-        <span className="block text-[13px] font-medium text-ink">{label}</span>
-        {desc && <span className="block text-xs text-muted mt-0.5">{desc}</span>}
-      </span>
-      <span className="relative shrink-0 mt-0.5">
-        <input type="checkbox" checked={checked} onChange={onChange} disabled={disabled} className="peer sr-only" />
-        <span className="block h-6 w-10 rounded-full bg-surface-3 peer-checked:bg-primary transition-colors
-          peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-primary
-          peer-disabled:opacity-50" />
-        <span className="absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform peer-checked:translate-x-4" />
-      </span>
-    </label>
   );
 }
 
@@ -460,12 +443,15 @@ export default function Setup() {
           {isAdmin && <PromptEditor key={guildId} label="Summary prompt" value={c.summaryPrompt}
             hint="Instructions for the transcript. Keep the JSON output shape for structured notes and todos."
             defaultValue={defaultSummaryPrompt} onSave={(summaryPrompt) => save({ summaryPrompt })} />}
-          {isAdmin && (c.summarizerProvider === 'ollama' || c.summarizerFallbackProvider === 'ollama') && (
+          {isAdmin && (c.summarizerProvider === 'ollama' || c.summarizerFallbackProvider === 'ollama') && (<>
             <PromptEditor key={`overview-${guildId}`} label="Overview prompt" value={c.overviewPrompt}
               hint="Instructions for the final recap of a long Ollama summary. Ask for plain text."
               defaultValue={defaultOverviewPrompt} maxLength={2000} rows={4}
               onSave={(overviewPrompt) => save({ overviewPrompt })} />
-          )}
+            <Switch checked={!!c.ollamaThink} onChange={(event) => save({ ollamaThink: event.target.checked })}
+              label="Let the model think first"
+              desc="For Ollama models that can reason before answering (e.g. Qwen 3.5, gpt-oss). The reasoning is never shown and can make summaries many times slower, so off is recommended." />
+          </>)}
         </Card>
 
         <Card title="Transcription" desc="How spoken audio becomes text.">

@@ -141,3 +141,18 @@ test('openDb adds bot_nickname to an existing guild_config without losing its ro
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('Ollama thinking is off by default and persists when turned on and off again', () => {
+  const db = openDb(':memory:');
+  assert.equal(getGuildConfig(db, 'g').ollamaThink, false);
+  setGuildConfig(db, 'g', { ollamaThink: true });
+  assert.equal(getGuildConfig(db, 'g').ollamaThink, true);
+  setGuildConfig(db, 'g', { ollamaThink: false });
+  assert.equal(getGuildConfig(db, 'g').ollamaThink, false);
+});
+
+test('servers saved before the Ollama thinking setting existed keep it off', () => {
+  const db = openDb(':memory:');
+  db.sql.prepare('INSERT INTO guild_config (guild_id, summarizer_provider) VALUES (?, ?)').run('g', 'ollama');
+  assert.equal(getGuildConfig(db, 'g').ollamaThink, false);
+});

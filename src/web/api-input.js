@@ -24,10 +24,11 @@ export function intQuery(value, max, fallback) {
 // the audio (cloud API cost, or the model the local sidecar must load), which
 // summarizer and fallback receive the transcript (cost, data leaving the box),
 // where the notes are posted, when the bot joins calls on its own, the
-// summarizer's instructions, audio retention, and the bot's visible name.
+// summarizer's instructions and whether an Ollama model reasons first (time on
+// a shared machine), audio retention, and the bot's visible name.
 export const ADMIN_CONFIG_FIELDS = [
   'sttProvider', 'sttModel', 'whisperModel', 'autoJoin', 'autoJoinMinPeople', 'autoJoinChannelIds',
-  'summaryPrompt', 'overviewPrompt', 'keepAudio', 'botNickname',
+  'summaryPrompt', 'overviewPrompt', 'ollamaThink', 'keepAudio', 'botNickname',
   'sharedMicUserIds',
   'provider', 'model', 'fallbackProvider', 'fallbackModel', 'notesChannelId',
 ];

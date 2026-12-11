@@ -215,3 +215,30 @@ test('OllamaSummarizer gives up when no first token arrives in time, without ret
     await new Promise((r) => server.close(r));
   }
 });
+
+test('OllamaSummarizer turns thinking off unless asked, and gives a thinking model room to reason', async () => {
+  const sent = [];
+  const notes = { tldr: 'Summary', topics: [], decisions: [], openQuestions: [], actionItems: [] };
+  const fetchImpl = async (_url, request) => {
+    sent.push(JSON.parse(request.body));
+    return ollamaReply({ message: { content: JSON.stringify(notes) } })();
+  };
+  await new OllamaSummarizer('qwen', 'http://x', fetchImpl).summarize('Transcript', {});
+  await new OllamaSummarizer('qwen', 'http://x', fetchImpl).ask('Who?');
+  const [plainNotes, plainAsk] = sent;
+  assert.equal(plainNotes.think, false);
+  assert.equal(plainAsk.think, false);
+  assert.equal(plainNotes.options.num_ctx, 8192);
+
+  await new OllamaSummarizer('qwen', 'http://x', fetchImpl, { think: true }).summarize('Transcript', {});
+  const thinking = sent[2];
+  // Left to the model's default: Ollama rejects think:true for a model that cannot think.
+  assert.equal('think' in thinking, false);
+  assert.ok(thinking.options.num_predict > plainNotes.options.num_predict);
+  assert.ok(thinking.options.num_ctx > plainNotes.options.num_ctx);
+});
+
+test('getSummarizer passes the server\'s Ollama thinking setting to the adapter', () => {
+  assert.equal(getSummarizer({ summarizerProvider: 'ollama', summarizerModel: 'qwen', ollamaThink: true }).think, true);
+  assert.equal(getSummarizer({ summarizerProvider: 'ollama', summarizerModel: 'qwen', ollamaThink: false }).think, false);
+});

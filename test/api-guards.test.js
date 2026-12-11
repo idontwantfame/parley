@@ -172,7 +172,7 @@ test('non-admins can change benign settings but not transcription, summarizer, d
   meeting(db);
   const call = await serve(t, db, { user: { id: 2, username: 'bob', isAdmin: false } });
   for (const patch of [{ sttProvider: 'sidecar' }, { sttModel: 'whisper-1' }, { whisperModel: 'large-v3' }, { autoJoin: false }, { autoJoinMinPeople: 3 },
-    { autoJoinChannelIds: null }, { summaryPrompt: 'x' }, { overviewPrompt: 'y' }, { keepAudio: true },
+    { autoJoinChannelIds: null }, { summaryPrompt: 'x' }, { overviewPrompt: 'y' }, { keepAudio: true }, { ollamaThink: true },
     { provider: 'fake' }, { model: 'm' }, { fallbackProvider: 'none' }, { fallbackModel: 'm' }, { notesChannelId: '123' }]) {
     assert.equal((await call('PATCH', '/guilds/g1/config', patch)).status, 403, JSON.stringify(patch));
   }

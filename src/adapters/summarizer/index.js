@@ -23,7 +23,7 @@ export function createAdapter(provider, model, env = envConfig, options = {}) {
 const label = (provider, model) => `${provider}:${model || ''}`;
 
 export function getSummarizer(cfg, env = envConfig) {
-  const options = { overviewPrompt: cfg.overviewPrompt };
+  const options = { overviewPrompt: cfg.overviewPrompt, think: cfg.ollamaThink };
   const primary = createAdapter(cfg.summarizerProvider, cfg.summarizerModel, env, options);
   const fbProvider = cfg.summarizerFallbackProvider;
   const fbModel = cfg.summarizerFallbackModel;

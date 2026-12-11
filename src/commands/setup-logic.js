@@ -118,6 +118,10 @@ export function validateSetup(input, env, current = null) {
     if (typeof input.keepAudio !== 'boolean') return { ok: false, error: 'Keep recordings must be true or false.' };
     patch.keepAudio = input.keepAudio;
   }
+  if (input.ollamaThink !== undefined) {
+    if (typeof input.ollamaThink !== 'boolean') return { ok: false, error: 'Ollama thinking must be true or false.' };
+    patch.ollamaThink = input.ollamaThink;
+  }
   if (input.autoJoinMinPeople !== undefined) {
     if (!Number.isSafeInteger(input.autoJoinMinPeople) || input.autoJoinMinPeople < 1) {
       return { ok: false, error: 'Auto-join minimum must be a whole number of at least 1.' };

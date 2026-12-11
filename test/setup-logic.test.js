@@ -237,3 +237,11 @@ test('validateSetup accepts, trims and clears a bot name, and rejects an over-lo
   assert.equal(tooLong.ok, false);
   assert.match(tooLong.error, /26 characters/);
 });
+
+test('Ollama thinking must be true or false', () => {
+  assert.deepEqual(validateSetup({ ollamaThink: true }, env), { ok: true, patch: { ollamaThink: true } });
+  assert.deepEqual(validateSetup({ ollamaThink: false }, env), { ok: true, patch: { ollamaThink: false } });
+  for (const value of ['true', 1, null]) {
+    assert.match(validateSetup({ ollamaThink: value }, env).error, /Ollama thinking must be true or false/);
+  }
+});

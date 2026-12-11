@@ -11,6 +11,10 @@ const CONTEXT_TOKENS = 8192;
 // Replies are streamed (ollama-stream.js): the HTTP client's own header and
 // body timeouts sit past both of its clocks so they never cut in first.
 const CLIENT_TIMEOUT_MARGIN_MS = 60_000;
+// Room a model that reasons may use before it writes the answer: Ollama counts
+// those tokens against num_predict and the context window. Without it the
+// reasoning can use up the whole budget and no notes are written at all.
+const THINKING_TOKENS = 4096;
 const TRANSCRIPT_CHUNK_SIZE = 6500;
 const OVERVIEW_GROUP_SIZE = 8;
 export const DEFAULT_OVERVIEW_PROMPT = 'Write a 2–4 sentence overview using only the chronological summaries below.';
@@ -80,9 +84,10 @@ function combineNotes(parts, tldr) {
 
 export class OllamaSummarizer {
   constructor(model, url = config.ollama.url, fetchImpl, {
-    overviewPrompt, firstTokenMs = FIRST_TOKEN_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS,
+    overviewPrompt, think = false, firstTokenMs = FIRST_TOKEN_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS,
   } = {}) {
     this.model = model; this.url = url;
+    this.think = think;
     this.firstTokenMs = firstTokenMs;
     this.idleMs = idleMs;
     this.fetchImpl = fetchImpl ?? fetchWithTimeouts(Math.max(firstTokenMs, idleMs) + CLIENT_TIMEOUT_MARGIN_MS);
@@ -99,11 +104,19 @@ export class OllamaSummarizer {
     }));
   }
 
+  // Generation settings for a reply of up to `answerTokens`. Thinking off sends
+  // think:false; on, the field is left out so the model reasons by default
+  // (Ollama rejects think:true for a model that cannot think) and gets room.
+  generation(answerTokens, options = {}) {
+    const reasoning = this.think ? THINKING_TOKENS : 0;
+    return {
+      ...(this.think ? {} : { think: false }),
+      options: { num_ctx: CONTEXT_TOKENS + reasoning, num_predict: answerTokens + reasoning, ...options },
+    };
+  }
+
   async structuredResponse(prompt, format, numPredict) {
-    const request = (input, limit) => this.chat(input, {
-      format,
-      options: { num_ctx: CONTEXT_TOKENS, num_predict: limit, temperature: 0.1 },
-    });
+    const request = (input, limit) => this.chat(input, { format, ...this.generation(limit, { temperature: 0.1 }) });
     let body = await request(prompt, numPredict);
     if (body.done_reason === 'length') {
       body = await request(
@@ -144,9 +157,7 @@ export class OllamaSummarizer {
         const prompt = `${this.overviewPrompt}${language}\n\n${stage} Return only one plain-text paragraph, at most ${maxSentences} sentences, without a title or JSON.\n\n${input}`;
         const started = performance.now();
         try {
-          const reply = await this.chat(prompt, {
-            options: { num_ctx: CONTEXT_TOKENS, num_predict: extended ? 650 : 360, temperature: 0.1 },
-          });
+          const reply = await this.chat(prompt, this.generation(extended ? 650 : 360, { temperature: 0.1 }));
           const text = reply.message?.content?.trim() ?? '';
           const overview = conciseOverview(text, maxSentences) || (reply.done_reason === 'stop' ? text : '');
           if (!overview) throw new Error('Empty overview');
@@ -190,7 +201,7 @@ export class OllamaSummarizer {
   }
 
   async ask(prompt) {
-    const body = await this.chat(prompt, { options: { num_ctx: CONTEXT_TOKENS, num_predict: 1800 } });
+    const body = await this.chat(prompt, this.generation(1800));
     if (body.done_reason === 'length') throw new Error('Ollama reached its output limit.');
     return stripThinking(body.message?.content ?? '');
   }

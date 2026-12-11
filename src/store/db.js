@@ -154,6 +154,9 @@ export function openDb(path) {
   if (!cols.some((c) => c.name === 'overview_prompt')) {
     sql.exec(`ALTER TABLE guild_config ADD COLUMN overview_prompt TEXT`);
   }
+  if (!cols.some((c) => c.name === 'ollama_think')) {
+    sql.exec('ALTER TABLE guild_config ADD COLUMN ollama_think INTEGER');
+  }
   if (!cols.some((c) => c.name === 'auto_join_min_people')) {
     sql.exec(`ALTER TABLE guild_config ADD COLUMN auto_join_min_people INTEGER`);
   }
