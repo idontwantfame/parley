@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import express from 'express';
 import { config } from '../src/config/env.js';
+import { ollamaNdjson } from './helpers/ollama-stream.js';
 import { openDb } from '../src/store/db.js';
 import { getGuildConfig, setGuildConfig } from '../src/store/config.js';
 import { reconcileOnBoot } from '../src/store/reconcile.js';
@@ -37,8 +38,8 @@ test('shared mic turns are diarized together, then approved names reach Ollama',
     const body = [];
     for await (const data of req) body.push(data);
     prompts.push(JSON.parse(Buffer.concat(body)).messages[0].content);
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ message: { content: JSON.stringify({
+    res.setHeader('content-type', 'application/x-ndjson');
+    res.end(ollamaNdjson({ message: { content: JSON.stringify({
       tldr: 'Notes', topics: [], decisions: [], openQuestions: [], actionItems: [],
     }) } }));
   });

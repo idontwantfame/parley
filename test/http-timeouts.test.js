@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fetchWithTimeouts, isTimeoutError, fileBlob } from '../src/adapters/http.js';
 
 // A server that only sends response headers once the "work" is done — exactly
-// how the STT sidecar and Ollama (stream:false) behave.
+// how the STT sidecar behaves.
 async function slowServer(delayMs) {
   const timers = new Set();
   let requests = 0;

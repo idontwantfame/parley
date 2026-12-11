@@ -73,6 +73,7 @@ test('Gemini summarize throws when the reply hit MAX_TOKENS', async () => {
 
 test('Ollama ask drops <think> blocks from the answer', async () => {
   const { OllamaSummarizer } = await import('../src/adapters/summarizer/ollama.js');
-  const s = new OllamaSummarizer('qwen3', 'http://x', async () => ({ ok: true, json: async () => ({ done_reason: 'stop', message: { content: '<think>plan</think>\nIt was Vex.' } }) }));
+  const { ollamaReply } = await import('./helpers/ollama-stream.js');
+  const s = new OllamaSummarizer('qwen3', 'http://x', ollamaReply({ done_reason: 'stop', message: { content: '<think>plan</think>\nIt was Vex.' } }));
   assert.equal(await s.ask('who?'), 'It was Vex.');
 });

@@ -2,9 +2,10 @@
 //
 // Node's built-in fetch gives up waiting for response *headers* after 300s
 // (undici's default headersTimeout), no matter how long an AbortSignal allows.
-// The STT sidecar and Ollama (stream:false) send headers only once the whole job
-// is done, so a long transcription/summary was cut off at 5 minutes and then
-// retried while the server was still working on the first copy. A dispatcher
+// The STT sidecar sends headers only once the whole job is done (and streamed
+// Ollama only with its first token, after loading the model), so a long
+// transcription/summary was cut off at 5 minutes and then retried while the
+// server was still working on the first copy. A dispatcher
 // whose header/body timeouts match the caller's own deadline fixes that.
 //
 // undici is the library behind Node's fetch; it is already installed (discord.js

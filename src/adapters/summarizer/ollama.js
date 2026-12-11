@@ -1,15 +1,16 @@
 import { NOTES_SCHEMA } from './gemini.js';
 import { normalizeNotes, summaryPrompt } from './notes.js';
 import { summaryLanguageInstruction } from './languages.js';
-import { httpError, withRetry } from './errors.js';
-import { fetchWithTimeouts, withTimeoutMessage } from '../http.js';
+import { withRetry } from './errors.js';
+import { fetchWithTimeouts } from '../http.js';
+import { streamOllamaChat, FIRST_TOKEN_TIMEOUT_MS, IDLE_TIMEOUT_MS } from './ollama-stream.js';
 import { stripThinking } from './parse.js';
 import { config } from '../../config/env.js';
 
 const CONTEXT_TOKENS = 8192;
-// Local CPU inference of a full chunk (num_predict up to 3000) can take many
-// minutes, and with stream:false Ollama sends no headers until it is done.
-const DEFAULT_TIMEOUT_MS = 900_000;
+// Replies are streamed (ollama-stream.js): the HTTP client's own header and
+// body timeouts sit past both of its clocks so they never cut in first.
+const CLIENT_TIMEOUT_MARGIN_MS = 60_000;
 const TRANSCRIPT_CHUNK_SIZE = 6500;
 const OVERVIEW_GROUP_SIZE = 8;
 export const DEFAULT_OVERVIEW_PROMPT = 'Write a 2–4 sentence overview using only the chronological summaries below.';
@@ -78,24 +79,24 @@ function combineNotes(parts, tldr) {
 }
 
 export class OllamaSummarizer {
-  constructor(model, url = config.ollama.url, fetchImpl, { overviewPrompt, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  constructor(model, url = config.ollama.url, fetchImpl, {
+    overviewPrompt, firstTokenMs = FIRST_TOKEN_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS,
+  } = {}) {
     this.model = model; this.url = url;
-    this.timeoutMs = timeoutMs;
-    this.fetchImpl = fetchImpl ?? fetchWithTimeouts(timeoutMs);
+    this.firstTokenMs = firstTokenMs;
+    this.idleMs = idleMs;
+    this.fetchImpl = fetchImpl ?? fetchWithTimeouts(Math.max(firstTokenMs, idleMs) + CLIENT_TIMEOUT_MARGIN_MS);
     this.overviewPrompt = overviewPrompt ?? DEFAULT_OVERVIEW_PROMPT;
   }
 
   chat(prompt, settings = {}) {
-    return withTimeoutMessage(() => withRetry(async () => {
-      const res = await this.fetchImpl(`${this.url}/api/chat`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: this.model, stream: false, messages: [{ role: 'user', content: prompt }], ...settings }),
-        signal: AbortSignal.timeout(this.timeoutMs),
-      });
-      if (!res.ok) throw httpError('Ollama', res.status, await res.text().catch(() => ''));
-      return res.json();
-    }), 'Ollama', this.timeoutMs);
+    return withRetry(() => streamOllamaChat({
+      fetchImpl: this.fetchImpl,
+      url: `${this.url}/api/chat`,
+      body: { model: this.model, messages: [{ role: 'user', content: prompt }], ...settings },
+      firstTokenMs: this.firstTokenMs,
+      idleMs: this.idleMs,
+    }));
   }
 
   async structuredResponse(prompt, format, numPredict) {

@@ -6,11 +6,12 @@ import { OpenCodeSummarizer } from '../src/adapters/summarizer/opencode.js';
 import { OpenRouterSummarizer } from '../src/adapters/summarizer/openrouter.js';
 import { getSummarizer } from '../src/adapters/summarizer/index.js';
 import { DEFAULT_MODELS } from '../src/adapters/summarizer/models.js';
+import { ollamaReply } from './helpers/ollama-stream.js';
 
 const okJson = (body) => async () => ({ ok: true, status: 200, json: async () => body });
 
 test('OllamaSummarizer parses message content JSON', async () => {
-  const fetchImpl = okJson({ message: { content: '{"tldr":"o","topics":[],"decisions":[],"openQuestions":[],"actionItems":[]}' } });
+  const fetchImpl = ollamaReply({ message: { content: '{"tldr":"o","topics":[],"decisions":[],"openQuestions":[],"actionItems":[]}' } });
   const s = new OllamaSummarizer('qwen', 'http://x', fetchImpl);
   const out = await s.summarize('t', { attendees: [] });
   assert.equal(out.tldr, 'o');
@@ -22,8 +23,8 @@ test('OllamaSummarizer retries output-length failures with a compact prompt', as
   const s = new OllamaSummarizer('qwen', 'http://x', async (_url, request) => {
     requests.push(JSON.parse(request.body));
     return requests.length === 1
-      ? okJson({ done_reason: 'length', message: { content: '{"tldr":' } })()
-      : okJson({ done_reason: 'stop', message: { content: JSON.stringify(notes) } })();
+      ? ollamaReply({ done_reason: 'length', message: { content: '{"tldr":' } })()
+      : ollamaReply({ done_reason: 'stop', message: { content: JSON.stringify(notes) } })();
   });
   assert.deepEqual(await s.summarize('Transcript', {}), notes);
   assert.ok(requests[1].options.num_predict > requests[0].options.num_predict);
@@ -46,7 +47,7 @@ test('OllamaSummarizer sends every transcript chunk and merges structured notes 
     const body = JSON.parse(request.body);
     requests.push(body);
     if (!body.format) {
-      return okJson({
+      return ollamaReply({
         done_reason: 'length',
         message: { content: sentences.join(' ') + ' Ein abgeschnittener' },
       })();
@@ -58,7 +59,7 @@ test('OllamaSummarizer sends every transcript chunk and merges structured notes 
       decisions: ['Termin bestätigt'], openQuestions: [],
       actionItems: [{ assignee: 'Alex', task: 'Termin mitteilen' }],
     };
-    return okJson({ message: { content: JSON.stringify(notes) } })();
+    return ollamaReply({ message: { content: JSON.stringify(notes) } })();
   };
   const input = 'FIRST' + 'a'.repeat(26000) + 'LAST';
   assert.deepEqual(await s.summarize(input, {
@@ -96,7 +97,7 @@ test('Ollama keeps intermediate overviews short when the final overview is custo
   const reply = 'They arrived. The gate was open. They followed the path. They met a guide. They camped.';
   const s = new OllamaSummarizer('qwen', 'http://x', async (_url, request) => {
     requests.push(JSON.parse(request.body));
-    return okJson({ done_reason: 'stop', message: { content: reply } })();
+    return ollamaReply({ done_reason: 'stop', message: { content: reply } })();
   }, { overviewPrompt: 'Describe how the session ended.' });
   const parts = Array.from({ length: 9 }, (_, index) => ({ tldr: `Event ${index} happened.` }));
   assert.equal(await s.combineOverviews(parts, {}), reply);
@@ -198,25 +199,18 @@ test('summarizer uses a configured prompt with the language and transcript', asy
   assert.match(prompt, /Transcript:\nhello transcript/);
 });
 
-test('OllamaSummarizer applies its own timeout to the header wait and does not retry it', async () => {
+test('OllamaSummarizer gives up when no first token arrives in time, without retrying', async () => {
   const { createServer } = await import('node:http');
   let requests = 0;
-  const timers = [];
-  const server = createServer((req, res) => {
-    requests++;
-    req.resume();
-    // Ollama with stream:false sends headers only when generation is finished.
-    timers.push(setTimeout(() => res.end('{"message":{"content":"late"}}'), 2500));
-  });
+  const server = createServer((req) => { requests++; req.resume(); }); // never answers
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   try {
-    const s = new OllamaSummarizer('qwen', `http://127.0.0.1:${server.address().port}`, undefined, { timeoutMs: 300 });
+    const s = new OllamaSummarizer('qwen', `http://127.0.0.1:${server.address().port}`, undefined, { firstTokenMs: 300 });
     const started = Date.now();
-    await assert.rejects(s.ask('hi'), /Ollama did not answer within/);
+    await assert.rejects(s.ask('hi'), /Ollama did not start answering within/);
     assert.ok(Date.now() - started < 2400);
     assert.equal(requests, 1);
   } finally {
-    timers.forEach(clearTimeout);
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
   }

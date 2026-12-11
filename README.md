@@ -368,7 +368,7 @@ Without a bot name, set `DISCORD_RECORDING_NICKNAME` in your environment to cust
 - **openai** — any OpenAI-compatible endpoint. Set `OPENAI_API_KEY` (and `OPENAI_BASE_URL` for third-party gateways).
 - **opencode** — [OpenCode Zen Go](https://opencode.ai/zen/go/v1/models) gateway (OpenAI-compatible). Set `OPENCODE_API_KEY`. Defaults to `glm-5.3` if no model is set. Use the **bare** model id (no `opencode/` prefix) — e.g. `glm-5.3`, `minimax-m3`, `kimi-k3`, `qwen3.8-max`. Override the endpoint with `OPENCODE_BASE_URL` (default `https://opencode.ai/zen/go/v1`).
 - **openrouter** — [OpenRouter](https://openrouter.ai/models) gateway (OpenAI-compatible): one key for models from many vendors. Set `OPENROUTER_API_KEY`. Defaults to `openai/gpt-4o-mini` if no model is set. Model ids are **vendor-namespaced** — e.g. `openai/gpt-4o-mini`, `anthropic/claude-sonnet-4`, `google/gemini-2.5-flash`. Override the endpoint with `OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`).
-- **ollama** — fully offline, no key. Set the reachable base address in **Settings → Summarizer → Ollama URL**, or with `OLLAMA_URL`. Dashboard edits apply immediately.
+- **ollama** — fully offline, no key. Set the reachable base address in **Settings → Summarizer → Ollama URL**, or with `OLLAMA_URL`. Dashboard edits apply immediately. Replies are streamed, so a slow machine is never cut off mid-reply: Parley waits up to 15 minutes for the first word (loading the model, reading the transcript, or queued behind other requests) and then gives up only if Ollama goes silent for 3 minutes.
 
 All providers return the same structured-notes shape, so output is consistent regardless of which you pick.
 
