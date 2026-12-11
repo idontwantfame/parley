@@ -138,6 +138,40 @@ test('openai-compatible does not retry a 4xx or a timeout', async () => {
   assert.equal(slow.calls.length, 1);
 });
 
+test('gpt-transcribe gets plain json and its language hint as languages[]', async () => {
+  const wav = Buffer.concat([wavHeader(64_000), Buffer.alloc(64_000)]); // 2s of 16kHz mono s16le
+  const { fetchImpl, calls } = captureFetch([{ ok: true, status: 200, body: { text: ' dzień dobry ', languages: [{ code: 'pl' }] } }]);
+  const stt = createOpenAICompatibleSTT({ baseUrl: 'http://x/v1', apiKey: 'k' }, { fetchImpl, readFile: async () => wav });
+  const out = await stt('/tmp/a.wav', { model: 'gpt-transcribe', language: 'pl' });
+  const form = calls[0].init.body;
+  assert.equal(form.get('response_format'), 'json');
+  assert.equal(form.get('timestamp_granularities[]'), null);
+  assert.deepEqual(form.getAll('languages[]'), ['pl']);
+  assert.equal(form.get('language'), null); // gpt-transcribe rejects the singular field
+  assert.equal(out.language, 'pl');
+  assert.deepEqual(out.words, [{ word: 'dzień dobry', start: 0, end: 2 }]);
+});
+
+test('gpt-transcribe sends no language hint when the language is auto-detected', async () => {
+  const { fetchImpl, calls } = captureFetch([{ ok: true, status: 200, body: { text: 'x', languages: [] } }]);
+  const out = await createOpenAICompatibleSTT({ baseUrl: 'http://x/v1', apiKey: 'k' }, { fetchImpl, readFile: fakeRead })('/tmp/a.wav', { model: 'gpt-transcribe', language: 'auto' });
+  assert.deepEqual(calls[0].init.body.getAll('languages[]'), []);
+  assert.equal(out.language, undefined);
+});
+
+test('rate limits and request timeouts are retried, unlike other 4xx errors', async () => {
+  for (const status of [408, 429]) {
+    const { fetchImpl, calls } = captureFetch([{ ok: false, status, body: 'slow down' }, { ok: true, status: 200, body: { text: 'ok' } }]);
+    const out = await createOpenAICompatibleSTT({ baseUrl: 'http://x/v1', apiKey: 'k' }, { fetchImpl, readFile: fakeRead, retries: 1 })('/tmp/a.wav', { model: 'whisper-1' });
+    assert.equal(out.text, 'ok', `status ${status}`);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('the OpenAI model list offers gpt-transcribe', () => {
+  assert.ok(STT_MODELS.openai.includes('gpt-transcribe'));
+});
+
 // ── resolver / model selection ───────────────────────────────────────────────
 
 test('resolveSttModel uses whisperModel for sidecar', () => {

@@ -7,10 +7,17 @@ import { errorBodySnippet, fileBlob, isTimeoutError, uploadName } from '../http.
 //
 // Whisper models are asked for `verbose_json` with word-level timestamps so the
 // response carries the same `{ text, words: [{ word, start, end }] }` our
-// pipeline already consumes from the local sidecar. OpenAI's gpt-4o
-// transcription models only return plain `json` (text, no timings), so their
-// text becomes one segment spanning the whole track.
+// pipeline already consumes from the local sidecar. OpenAI's GPT
+// transcription models (gpt-transcribe, gpt-4o-transcribe, gpt-4o-mini-
+// transcribe) only return plain `json` (text, no timings), so their text
+// becomes one segment spanning the whole track. OpenAI retires whisper-1 and
+// the gpt-4o models on 2027-02-26; gpt-transcribe is their successor.
 const TEXT_ONLY_MODELS = /^gpt-.*transcribe/i;
+// gpt-transcribe takes its language hint as `languages[]` and rejects the
+// singular `language` the other models use.
+const LANGUAGE_LIST_MODELS = new Set(['gpt-transcribe']);
+// Client errors that a later attempt can get past; other 4xx fail the same way again.
+const RETRYABLE_CLIENT_STATUS = new Set([408, 429]);
 
 function supportsWordTimestamps(model) {
   return !TEXT_ONLY_MODELS.test(model || '');
@@ -38,7 +45,9 @@ function buildForm(file, filePath, opts) {
   }
   // Whisper auto-detects language when none is supplied; only pin it when
   // the user picked a specific ISO code (our 'auto' sentinel means detect).
-  if (opts.language && opts.language !== 'auto') form.append('language', opts.language);
+  if (opts.language && opts.language !== 'auto') {
+    form.append(LANGUAGE_LIST_MODELS.has(opts.model) ? 'languages[]' : 'language', opts.language);
+  }
   if (opts.vocabulary) form.append('prompt', opts.vocabulary);
   return form;
 }
@@ -60,9 +69,10 @@ export function createOpenAICompatibleSTT({ baseUrl, apiKey, label = 'STT' }, de
     });
     if (res.ok) return res.json();
     const body = await errorBodySnippet(res);
-    // A 4xx (bad key, unsupported parameter, quota) fails the same way again.
+    // A 4xx (bad key, unsupported parameter, quota) fails the same way again;
+    // a rate limit or request timeout may not.
     throw Object.assign(new Error(`${label} HTTP ${res.status}${body ? `: ${body}` : ''}`),
-      { status: res.status, noRetry: res.status < 500 });
+      { status: res.status, noRetry: res.status < 500 && !RETRYABLE_CLIENT_STATUS.has(res.status) });
   }
 
   return async function transcribe(filePath, opts = {}) {
@@ -104,5 +114,11 @@ export function normalize(json, { durationSec = null } = {}) {
       .filter((s) => Number.isFinite(s?.start) && Number.isFinite(s?.end))
       .map((s) => ({ start: s.start, end: s.end, text: String(s.text ?? '').trim() }))
     : [];
-  return { text, words, ...(segments.length ? { segments } : {}), language: json?.language };
+  return { text, words, ...(segments.length ? { segments } : {}), language: json?.language ?? firstLanguage(json) };
+}
+
+// gpt-transcribe reports what it detected as a `languages` list (empty when unsure).
+function firstLanguage(json) {
+  const first = Array.isArray(json?.languages) ? json.languages[0] : undefined;
+  return typeof first === 'string' ? first : first?.code;
 }

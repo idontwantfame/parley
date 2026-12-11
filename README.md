@@ -353,7 +353,7 @@ Without a bot name, set `DISCORD_RECORDING_NICKNAME` in your environment to cust
 | `provider` | Summarizer: `gemini` (default), `openai`, `ollama`, `opencode`, `openrouter` |
 | `model` | Model for the chosen provider — type to search the provider's live catalog (autocomplete) |
 | `stt_provider` | Speech-to-text backend: `sidecar` (local faster-whisper, default), `openai` |
-| `stt_model` | Cloud STT model when using `openai` (e.g. `whisper-1`) |
+| `stt_model` | Cloud STT model when using `openai` (e.g. `whisper-1`, `gpt-transcribe`) |
 | `whisper_model` | Local sidecar size: `tiny`, `base`, `small`, `medium`, `large-v3`, `large-v3-turbo` |
 | `notes_channel` | Text channel where notes are posted (defaults to the meeting's channel) |
 | `thread` | Post notes in a thread (default: on) |
@@ -381,11 +381,11 @@ All providers return the same structured-notes shape, so output is consistent re
 Speech-to-text is pluggable per server. The default needs no API key; the cloud options need no Python sidecar.
 
 - **sidecar** *(default)* — local [faster-whisper](https://github.com/SYSTRAN/faster-whisper) running in its own container. Fully offline and free. Transcription runs on your **NVIDIA GPU automatically** when available (falls back to CPU; override with `STT_DEVICE=cpu|cuda` and `STT_COMPUTE`), and uses **batched inference** for 1.7–2.6x throughput (`STT_BATCH_SIZE` tunes the batch, `0` disables). Pick a model size from `tiny` to `large-v3-turbo`.
-- **openai** — OpenAI or any OpenAI-compatible `/audio/transcriptions` endpoint. Set `OPENAI_API_KEY` (and `OPENAI_BASE_URL`). Lets you skip running the sidecar entirely.
+- **openai** — OpenAI or any OpenAI-compatible `/audio/transcriptions` endpoint. Models: `whisper-1` (default), `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`. OpenAI retires all but `gpt-transcribe` on 26 February 2027, so switch to it before then. Set `OPENAI_API_KEY` (and `OPENAI_BASE_URL`). Lets you skip running the sidecar entirely.
 
 **Sidecar access key.** The sidecar has no login of its own. If it's reachable by other devices — e.g. it runs on another PC on your network — set the same `STT_API_KEY` for Parley and the sidecar (in the project `.env`, which Docker Compose passes to both). The sidecar then refuses requests without it; Parley's **Settings → Transcription** shows whether a key is set. A key saved from the dashboard only reaches Parley, so set it on the sidecar's environment too. The sidecar also answers *busy* when its queue is full (`STT_MAX_QUEUE`, default 8 waiting requests); Parley waits and retries instead of failing.
 
-Every backend returns the same `{ text, words }` shape with word-level timestamps, so per-speaker attribution and talk-time stats work the same way regardless of provider. Switch in **Settings → Transcription** or with `/setup stt_provider:…`.
+Every backend returns the same `{ text, words }` shape, so per-speaker attribution and talk-time stats work the same way regardless of provider. The sidecar and `whisper-1` return timestamps, giving sentence-level transcript lines; the GPT transcription models return text only, so each speaking turn becomes one line spanning its recorded length. Switch in **Settings → Transcription** or with `/setup stt_provider:…`.
 
 > Want to try it before wiring up a meeting? `node scripts/try-stt.mjs --provider openai` transcribes a recorded `.pcm` track (or any `--file`) and prints the text + timing.
 
