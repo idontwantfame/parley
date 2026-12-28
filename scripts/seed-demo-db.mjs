@@ -2,18 +2,23 @@
 // and brag video. Uses the same store layer the app uses, so the real web UI
 // renders against on-brand fictional data (no real client meetings).
 //
-//   node scripts/seed-demo-db.mjs [outPath]
+//   node scripts/seed-demo-db.mjs [outPath] [--force]
 //
-// Default out: ./demo/meetings.db (created fresh each run).
+// Default out: ./demo/meetings.db. An existing file is only replaced with --force.
 import { mkdirSync, rmSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { openDb } from '../src/store/db.js';
 
-const out = resolve(process.argv[2] || join(process.cwd(), 'demo', 'meetings.db'));
-mkdirSync(dirname(out), { recursive: true });
-for (const suffix of ['', '-wal', '-shm']) {
-  if (existsSync(out + suffix)) rmSync(out + suffix);
+const args = process.argv.slice(2);
+const force = args.includes('--force');
+const out = resolve(args.find((arg) => arg !== '--force') || join(process.cwd(), 'demo', 'meetings.db'));
+const existing = ['', '-wal', '-shm'].map((suffix) => out + suffix).filter((path) => existsSync(path));
+if (existing.length && !force) {
+  console.error(`${existing[0]} already exists. Add --force to delete it and create a new demo database.`);
+  process.exit(1);
 }
+mkdirSync(dirname(out), { recursive: true });
+for (const path of existing) rmSync(path);
 
 const db = openDb(out);
 
