@@ -2,6 +2,7 @@ import { NOTES_SCHEMA } from './gemini.js';
 import { normalizeNotes, summaryPrompt } from './notes.js';
 import { isInOtherScript, languageReminder, summaryLanguageInstruction } from './languages.js';
 import { translateNotes } from './translate-notes.js';
+import { mergeSameTasks, TASK_GROUPS_SCHEMA } from './merge-tasks.js';
 import { withRetry } from './errors.js';
 import { fetchWithTimeouts } from '../http.js';
 import { streamOllamaChat, FIRST_TOKEN_TIMEOUT_MS, IDLE_TIMEOUT_MS } from './ollama-stream.js';
@@ -236,7 +237,9 @@ export class OllamaSummarizer {
       ));
       onProgress?.({ durationMs: Math.round(performance.now() - started) });
     }
-    return combineNotes(parts, await this.combineOverviews(parts, meta, onProgress));
+    const notes = combineNotes(parts, await this.combineOverviews(parts, meta, onProgress));
+    const actionItems = await mergeSameTasks(notes.actionItems, (prompt) => this.structuredResponse(prompt, TASK_GROUPS_SCHEMA, PART_TOKENS));
+    return { ...notes, actionItems };
   }
 
   // `answerChars`: how long the answer may become, for more than a short one.
