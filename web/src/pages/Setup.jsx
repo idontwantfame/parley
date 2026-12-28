@@ -13,6 +13,7 @@ import { ConnectionForm, BotStatusBadge } from '../components/Connection.jsx';
 import SecretEditor from '../components/SecretEditor.jsx';
 import SidecarControl from '../components/SidecarControl.jsx';
 
+const SAVED_MESSAGE_MS = 2400;
 const WHISPER = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo'];
 
 // Model defaults come from the server (adapters/summarizer/models.js) so the
@@ -43,7 +44,8 @@ function useCatalog(provider) {
   const load = useCallback((refresh) => {
     const mine = ++seq.current;
     if (!provider) { setState({ catalog: null, loading: false }); return; }
-    setState((s) => ({ ...s, loading: true }));
+    // A refresh keeps the list; another provider's list must not be offered here.
+    setState((s) => ({ catalog: refresh ? s.catalog : null, loading: true }));
     api.providerModels(provider, refresh)
       .then((catalog) => { if (seq.current === mine) setState({ catalog, loading: false }); })
       .catch(() => { if (seq.current === mine) setState({ catalog: null, loading: false }); });
@@ -51,7 +53,6 @@ function useCatalog(provider) {
   useEffect(() => { load(false); }, [load]);
   return { catalog: state.catalog, loading: state.loading, reload: () => load(true) };
 }
-
 
 function Card({ title, desc, children }) {
   return (
@@ -191,6 +192,7 @@ function SidecarKeySetting({ present, onSaved }) {
 
 /* ── Connection card (server-wide Discord + STT settings) ────────────────── */
 function ConnectionCard({ sys, onChanged }) {
+  const isAdmin = useIsAdmin();
   const [open, setOpen] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [restartErr, setRestartErr] = useState(null);
@@ -221,10 +223,10 @@ function ConnectionCard({ sys, onChanged }) {
           {bot && <BotStatusBadge bot={bot} />}
           {bot?.guildCount > 0 && <span className="text-xs text-muted">{bot.guildCount} server{bot.guildCount === 1 ? '' : 's'}</span>}
         </div>
-        <div className="flex items-center gap-2">
+        {isAdmin && <div className="flex items-center gap-2">
           <button onClick={restart} disabled={restarting} className="btn btn-ghost !py-1.5">{restarting ? 'Reconnecting…' : 'Reconnect'}</button>
           <button onClick={() => setOpen((o) => !o)} className="btn btn-ghost !py-1.5">{open ? 'Close' : 'Edit credentials'}</button>
-        </div>
+        </div>}
       </div>
       {bot?.state === 'error' && bot?.error && <p className="text-xs text-error mt-2">{bot.error}</p>}
       {restartErr && <p className="text-xs text-error mt-2" role="alert">{restartErr}</p>}
@@ -245,6 +247,14 @@ export default function Setup() {
   const [data, setData] = useState(null);
   const [msg, setMsg] = useState('');
   const [msgErr, setMsgErr] = useState(false);
+  const msgTimer = useRef(null);
+  useEffect(() => () => clearTimeout(msgTimer.current), []);
+  // "Saved" goes away by itself; an error stays until the next action.
+  function showMessage(text, isError = false) {
+    clearTimeout(msgTimer.current);
+    setMsg(text); setMsgErr(isError);
+    if (!isError) msgTimer.current = setTimeout(() => setMsg(''), SAVED_MESSAGE_MS);
+  }
   // "Draft" providers: when you pick a cloud provider that has no API key yet,
   // we stage the choice (reveal its key field) WITHOUT saving — saving would be
   // rejected server-side ("key not set"). Once the key is added we auto-commit.
@@ -265,7 +275,7 @@ export default function Setup() {
   }, [guildId]);
   useEffect(() => {
     // Switching servers: drop the previous server's config before loading.
-    setData(null); setLoadErr(null); setSumDraft(null); setSttDraft(null);
+    setData(null); setLoadErr(null); setSumDraft(null); setSttDraft(null); setMsg('');
     reload();
   }, [reload]);
 
@@ -311,20 +321,20 @@ export default function Setup() {
     // The response belongs to the server it was saved for: if the switcher
     // moved on meanwhile (or the page reset), it must not land on screen.
     const forGuild = guildId;
+    setMsg('');
     try {
       const r = await api.saveConfig(forGuild, patch);
       if (current.current === forGuild) setData((d) => (d ? { ...d, config: r.config } : d));
-      setMsg('Saved'); setMsgErr(false);
+      showMessage('Saved');
       // Switching the transcription backend may have auto-started/stopped the
       // local sidecar; refresh system status so its pill reflects reality.
       if (patch.sttProvider !== undefined || patch.sharedMicUserIds !== undefined) refreshSys?.();
       return r;
     } catch (e) {
-      setMsg(e.message); setMsgErr(true);
+      showMessage(current.current === forGuild ? e.message : `Not saved for the previous server: ${e.message}`, true);
       if (rethrow) throw e;
       return false;
     }
-    finally { setTimeout(() => setMsg(''), 2400); }
   };
   const sel = 'input appearance-none pr-9 cursor-pointer';
 
@@ -406,7 +416,7 @@ export default function Setup() {
             </div>
           </Field>
 
-          {sumKeyed && <KeyEditor provider={sumProvider} present={!!secrets[sumProvider]} onChanged={commitSumKey} autoEdit={!!sumDraft} />}
+          {sumKeyed && <KeyEditor key={sumProvider} provider={sumProvider} present={!!secrets[sumProvider]} onChanged={commitSumKey} autoEdit={!!sumDraft} />}
 
           {!sumDraft && (
           <Field label="Model" hint="Type to search the provider's catalog. Any id it supports also works — press Enter to use what you typed.">
@@ -471,7 +481,7 @@ export default function Setup() {
           </Field>
 
           {sttKeyed && (
-            <KeyEditor provider={STT_KEY[sttProvider]} present={!!secrets[STT_KEY[sttProvider]]} onChanged={commitSttKey} autoEdit={!!sttDraft} />
+            <KeyEditor key={sttProvider} provider={STT_KEY[sttProvider]} present={!!secrets[STT_KEY[sttProvider]]} onChanged={commitSttKey} autoEdit={!!sttDraft} />
           )}
 
           {sttDraft ? null : c.sttProvider === 'sidecar' ? (
@@ -540,7 +550,7 @@ export default function Setup() {
 
         <Card title="Behavior">
           <AdminFieldset isAdmin={isAdmin}>
-          <BotNameSetting key={`${guildId}:${c.botNickname ?? ''}`} value={c.botNickname} save={save} />
+          <BotNameSetting key={guildId} value={c.botNickname} save={save} />
           <Switch checked={c.autoJoin} onChange={(e) => save({ autoJoin: e.target.checked })}
             label="Auto-join voice" desc="Start recording automatically when a voice channel reaches the minimum below." />
           <Field label="Minimum people to auto-join" hint="Counts people only. Set to 1 to record solo sessions automatically.">
@@ -570,15 +580,18 @@ const BOT_NAME_MAX = 26;
 
 /** The bot's nickname in this server, applied in Discord as soon as it's saved. */
 function BotNameSetting({ value, save }) {
+  const [draft, setDraft] = useState(null); // null: not edited, show the saved name
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState(null);
 
   async function submit(event) {
     event.preventDefault();
-    const name = String(new FormData(event.currentTarget).get('botName') ?? '').trim();
+    const typed = draft;
+    const name = (typed ?? value ?? '').trim();
     setSaving(true); setNote(null);
     try {
       const r = await save({ botNickname: name || null });
+      if (r) setDraft((cur) => (cur === typed ? null : cur)); // keep what was typed meanwhile
       if (r?.nicknameError) {
         const permission = /permission/i.test(r.nicknameError)
           ? ' Give the bot the Change Nickname permission in this server.' : '';
@@ -593,7 +606,8 @@ function BotNameSetting({ value, save }) {
     <Field label="Bot name"
       hint={`The bot's nickname in this server, shown as “[REC] name” while recording. Up to ${BOT_NAME_MAX} characters. Leave empty to use its Discord account name.`}>
       <form className="flex items-center gap-2" onSubmit={submit}>
-        <input className="input flex-1" name="botName" aria-label="Bot name" defaultValue={value ?? ''}
+        <input className="input flex-1" aria-label="Bot name" value={draft ?? value ?? ''}
+          onChange={(event) => setDraft(event.target.value)}
           placeholder="Discord account name" autoComplete="off" />
         <button className="btn btn-primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save name'}</button>
       </form>

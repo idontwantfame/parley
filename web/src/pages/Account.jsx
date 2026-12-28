@@ -194,15 +194,16 @@ function UserRow({ u, me, onChanged }) {
 function UsersCard({ me }) {
   const [users, setUsers] = useState(null);
   const [err, setErr] = useState(null);
-  function reload() { api.users().then((r) => setUsers(r.users)).catch((e) => setErr(e?.message || 'Failed to load users')); }
+  function reload() {
+    api.users().then((r) => { setUsers(r.users); setErr(null); }).catch((e) => setErr(e?.message || 'Failed to load users'));
+  }
   useEffect(() => { reload(); }, []);
 
   return (
     <Card title="Users" desc="People who can sign in to this dashboard." action={<AddUserForm onCreated={reload} />}>
-      {err ? (
-        <p className="text-sm text-error">{err}</p>
-      ) : !users ? (
-        <div className="space-y-2">{[0, 1].map((i) => <div key={i} className="h-12 skeleton rounded-md" />)}</div>
+      {err && <p className="text-sm text-error">{err}</p>}
+      {!users ? (
+        !err && <div className="space-y-2">{[0, 1].map((i) => <div key={i} className="h-12 skeleton rounded-md" />)}</div>
       ) : users.length === 0 ? (
         <Empty icon={Icon.Users} title="No users yet" />
       ) : (

@@ -20,6 +20,17 @@ export function useElapsed(startedAt) {
   return Math.max(0, now - start);
 }
 
+/** Shown while the list of recordings can't be refreshed and may be out of date. */
+export function LiveConnectionNotice() {
+  const { error } = useLive();
+  if (!error) return null;
+  return (
+    <div className="mb-5 text-sm text-error bg-error-soft rounded-sm px-3 py-2" role="status">
+      Connection lost, retrying… The recordings shown may be out of date. ({error})
+    </div>
+  );
+}
+
 /** Small pulsing "REC" dot. */
 export function RecDot({ size = 8 }) {
   return (

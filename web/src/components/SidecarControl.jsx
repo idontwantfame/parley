@@ -31,9 +31,12 @@ export default function SidecarControl({ sys, onChanged }) {
   if (!sc.managed) {
     return (
       <div className="rounded-md bg-surface-2 px-3.5 py-3 text-xs text-muted">
+        {sc.device && <div className="mb-2"><DeviceBadge device={sc.device} model={sc.model} batchSize={sc.batchSize} /></div>}
         The local whisper sidecar is managed outside this process
         {sc.url ? <> (<code className="text-ink-2">{sc.url}</code>)</> : null}. In Docker it runs as its
         own container and starts/stops with <code className="text-ink-2">docker compose</code>.
+        {sc.device === 'cpu' && <CpuWarning />}
+        {sc.error && <p className="text-error mt-1.5">{sc.error}</p>}
       </div>
     );
   }
@@ -61,15 +64,19 @@ export default function SidecarControl({ sys, onChanged }) {
           ? 'Transcribing locally on this machine. Turn it off to free CPU/RAM when using a cloud API.'
           : 'Off. Start it to transcribe locally without a cloud API.'}
       </p>
-      {running && sc.device === 'cpu' && (
-        <p className="text-xs mt-2 rounded-sm px-2.5 py-2" style={{ color: 'var(--warn)', background: 'var(--warn-soft)' }}>
-          ⚠ Running on <b>CPU</b> — transcription is roughly 7x slower than GPU and is the usual cause of
-          lag on longer meetings. If this machine has an NVIDIA GPU, install the CUDA libraries so the
-          sidecar can use it (see the README GPU section).
-        </p>
-      )}
+      {running && sc.device === 'cpu' && <CpuWarning />}
       {(err || sc.error) && <p className="text-xs text-error mt-1.5">{err || sc.error}</p>}
     </div>
+  );
+}
+
+function CpuWarning() {
+  return (
+    <p className="text-xs mt-2 rounded-sm px-2.5 py-2" style={{ color: 'var(--warn)', background: 'var(--warn-soft)' }}>
+      ⚠ Running on <b>CPU</b> — transcription is roughly 7x slower than GPU and is the usual cause of
+      lag on longer meetings. If this machine has an NVIDIA GPU, install the CUDA libraries so the
+      sidecar can use it (see the README GPU section).
+    </p>
   );
 }
 

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api.js';
 import { useGuild } from '../GuildContext.jsx';
+import { useLeaveGuard } from '../hooks/useLeaveGuard.js';
 import { useIsAdmin } from '../AuthContext.jsx';
 import { Page, PageHead } from '../components/Page.jsx';
 import Field from '../components/Field.jsx';
@@ -10,6 +11,7 @@ import { LANGS } from '../lib/languages.js';
 
 const MAX_SPEAKERS = 20;
 const TITLE_MAX = 100;
+const LEAVE_WARNING = 'The recording is still uploading. Leaving this page cancels the upload. Leave anyway?';
 
 function fmtSize(bytes) {
   if (!Number.isFinite(bytes)) return '';
@@ -136,11 +138,13 @@ function ImportForm({ guildId, cap, onUploadingChange }) {
   const [post, setPost] = useState(false);
   const [progress, setProgress] = useState(null); // 0..1 while uploading
   const [error, setError] = useState(null);
-  const upload = useRef(null);
+  const upload = useRef(null); // the running upload's AbortController
 
   // Leaving the page mid-upload cancels it instead of finishing in the background.
   useEffect(() => () => upload.current?.abort(), []);
   const uploading = progress !== null;
+  const isUploading = useCallback(() => upload.current !== null, []);
+  useLeaveGuard(uploading, isUploading, LEAVE_WARNING);
   useEffect(() => { onUploadingChange(uploading); }, [uploading, onUploadingChange]);
   useEffect(() => () => onUploadingChange(false), [onUploadingChange]);
 
@@ -171,8 +175,10 @@ function ImportForm({ guildId, cap, onUploadingChange }) {
         minSpeakers: count > 0 ? count : undefined,
         maxSpeakers: count > 0 ? count : undefined,
       }, { onProgress: setProgress, signal: upload.current.signal });
+      upload.current = null;
       navigate(`/meetings/${res.meetingId}`);
     } catch (err) {
+      upload.current = null;
       if (!err.cancelled) setError(err.message);
       setProgress(null);
     }

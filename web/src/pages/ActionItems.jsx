@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api.js';
 import { useGuild } from '../GuildContext.jsx';
+import { useSingleFlight } from '../hooks/useSingleFlight.js';
 import { useIsAdmin } from '../AuthContext.jsx';
 import { Page, PageHead } from '../components/Page.jsx';
 import { Avatar, Icon, Empty } from '../components/ui.jsx';
@@ -23,7 +24,7 @@ function AssigneeChips({ assignees }) {
   if (assignees.length === 0) return <span className="chip text-muted">Unassigned</span>;
   return assignees.map((a) => (
     <span key={personKey(a)} className="inline-flex items-center gap-1.5 chip" title={a.userId ? undefined : 'Not linked to a Discord member'}>
-      <Avatar name={a.name} size={15} />{a.name}{!a.userId && <span className="text-faint">?</span>}
+      <Avatar name={a.name} size={15} />{a.name}{!a.userId && <span className="text-muted">?</span>}
     </span>
   ));
 }
@@ -177,6 +178,7 @@ export default function ActionItems() {
   const [mergeMode, setMergeMode] = useState(false);
   const [selected, setSelected] = useState(() => new Set());
   const [merging, setMerging] = useState(false);
+  const [restoring, runRestore] = useSingleFlight();
 
   useEffect(() => { setPerson(ALL); setShowDone(false); setMergeMode(false); setUndo(null); }, [guildId]);
 
@@ -215,17 +217,23 @@ export default function ActionItems() {
     } catch (e) { setActionErr(errorText(e)); }
   }
 
-  async function restore() {
+  // Undo stays on offer until the item is really back.
+  function restore() {
     const todo = undo;
-    setUndo(null);
-    try { await api.restoreTodo(todo.id); setVersion((v) => v + 1); }
-    catch (e) { setActionErr(errorText(e)); }
+    return runRestore(async () => {
+      try {
+        await api.restoreTodo(todo.id);
+        setActionErr(null);
+        setUndo((cur) => (cur?.id === todo.id ? null : cur)); // another item may have been deleted meanwhile
+        setVersion((v) => v + 1);
+      } catch (e) { setActionErr(errorText(e)); }
+    });
   }
 
   async function mergeSelected() {
     setMerging(true);
     try {
-      await api.mergeTodos([...selected]);
+      await api.mergeTodos(chosen.map((t) => t.id));
       setActionErr(null);
       setMergeMode(false); setSelected(new Set());
       setVersion((v) => v + 1);
@@ -263,6 +271,9 @@ export default function ActionItems() {
     if (activePerson === UNASSIGNED) return t.assignees.length === 0;
     return t.assignees.some((a) => personKey(a) === activePerson);
   }), [todos, activePerson]);
+  // Only what is on screen gets merged: a filter can hide selected items.
+  const chosen = visible.filter((t) => selected.has(t.id));
+  const hiddenCount = todos.filter((t) => selected.has(t.id)).length - chosen.length;
 
   if (!guildId) return <Page><Empty icon={Icon.CheckSquare} title="No server selected" /></Page>;
 
@@ -296,7 +307,7 @@ export default function ActionItems() {
         <div role="status" className="flex items-center justify-between gap-3 text-sm bg-surface-2 border border-border rounded-sm px-3 py-2 mb-4">
           <span className="text-ink-2 truncate">Deleted “{undo.task}”</span>
           <div className="flex items-center gap-1 shrink-0">
-            <button onClick={restore} className="btn btn-ghost !py-1">Undo</button>
+            <button onClick={restore} disabled={restoring} className="btn btn-ghost !py-1">Undo</button>
             <button onClick={() => setUndo(null)} aria-label="Dismiss" className="h-7 w-7 grid place-items-center text-muted hover:text-ink">×</button>
           </div>
         </div>
@@ -304,12 +315,13 @@ export default function ActionItems() {
       {mergeMode && (
         <div className="sticky top-0 z-10 flex items-center justify-between gap-3 text-sm card px-3 py-2 mb-4">
           <span className="text-ink-2">
-            {selected.size < 2 ? 'Select the items that say the same thing.' : `${selected.size} selected. The oldest keeps its text and gains every assignee.`}
+            {chosen.length < 2 ? 'Select the items that say the same thing.' : `${chosen.length} selected. The oldest keeps its text and gains every assignee.`}
+            {hiddenCount > 0 && ` ${hiddenCount} selected item${hiddenCount === 1 ? ' is' : 's are'} hidden by the filter and won't be merged.`}
           </span>
           <div className="flex items-center gap-2 shrink-0">
             <button onClick={() => { setMergeMode(false); setSelected(new Set()); }} className="btn btn-ghost !py-1.5">Cancel</button>
-            <button onClick={mergeSelected} disabled={selected.size < 2 || merging} className="btn btn-primary !py-1.5">
-              {merging ? 'Merging…' : `Merge ${selected.size >= 2 ? selected.size : ''}`.trim()}
+            <button onClick={mergeSelected} disabled={chosen.length < 2 || merging} className="btn btn-primary !py-1.5">
+              {merging ? 'Merging…' : `Merge ${chosen.length >= 2 ? chosen.length : ''}`.trim()}
             </button>
           </div>
         </div>
@@ -317,17 +329,17 @@ export default function ActionItems() {
 
       <div className="flex items-center gap-2 mb-5 flex-wrap">
         <button onClick={() => setPerson(ALL)} className={`chip ${activePerson === ALL ? '!bg-primary-soft !text-ink' : ''}`}>
-          Everyone <span className="text-faint">{todos.length}</span>
+          Everyone <span className="text-muted">{todos.length}</span>
         </button>
         {chips.people.map((p) => (
           <button key={p.key} onClick={() => setPerson(p.key)} className={`chip ${person === p.key ? '!bg-primary-soft !text-ink' : ''}`}
             title={p.linked ? undefined : 'Not linked to a Discord member'}>
-            <Avatar name={p.name} size={15} />{p.name}{!p.linked && <span className="text-faint">?</span>} <span className="text-faint">{p.count}</span>
+            <Avatar name={p.name} size={15} />{p.name}{!p.linked && <span className="text-muted">?</span>} <span className="text-muted">{p.count}</span>
           </button>
         ))}
         {chips.unassigned > 0 && (
           <button onClick={() => setPerson(UNASSIGNED)} className={`chip ${person === UNASSIGNED ? '!bg-primary-soft !text-ink' : ''}`}>
-            Unassigned <span className="text-faint">{chips.unassigned}</span>
+            Unassigned <span className="text-muted">{chips.unassigned}</span>
           </button>
         )}
       </div>

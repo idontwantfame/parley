@@ -16,9 +16,9 @@
   --radius: 14px;
   --radius-sm: 9px;
   --radius-lg: 20px;
-  --font-sans: "Manrope", ui-sans-serif, system-ui, -apple-system, sans-serif;
-  --font-display: "Bricolage Grotesque", var(--font-sans);
-  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", monospace;
+  --font-sans: "Manrope Variable", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Bricolage Grotesque Variable", var(--font-sans);
+  --font-mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", monospace;
 }
 
 /* ─── Dark theme (default) ──────────────────────────────────────────────── */
@@ -33,11 +33,12 @@
 
   --ink:           #ECEEF6;   /* primary text */
   --ink-2:         #AAB1C6;   /* secondary text */
-  --muted:         #6E768E;   /* tertiary / meta */
-  --faint:         #444B5E;   /* disabled / ghost */
+  --muted:         #7F87A0;   /* tertiary / meta */
+  --faint:         #798199;   /* small notes, chart axes */
 
   --primary:       #7C82F2;   /* brand indigo-violet */
-  --primary-ink:   #FFFFFF;   /* text on primary */
+  --primary-fill:  #5159E6;   /* primary behind white text (needs 4.5:1) */
+  --primary-ink:   #FFFFFF;   /* text on primary-fill */
   --primary-soft:  rgba(124,130,242,0.14);
   --primary-glow:  rgba(124,130,242,0.30);
   --accent:        #3DD68C;   /* emerald */
@@ -71,6 +72,7 @@
   --faint:         #A6ACC0;
 
   --primary:       #5159E6;
+  --primary-fill:  #5159E6;
   --primary-ink:   #FFFFFF;
   --primary-soft:  rgba(81,89,230,0.10);
   --primary-glow:  rgba(81,89,230,0.18);
@@ -152,7 +154,7 @@ mark { background: var(--primary-soft); color: var(--ink); border-radius: 4px; p
     cursor: pointer; transition: all .14s ease;
     border: 1px solid transparent; white-space: nowrap;
   }
-  .btn-primary { background: var(--primary); color: var(--primary-ink); box-shadow: 0 1px 0 rgba(0,0,0,.1), 0 8px 20px -12px var(--primary-glow); }
+  .btn-primary { background: var(--primary-fill); color: var(--primary-ink); box-shadow: 0 1px 0 rgba(0,0,0,.1), 0 8px 20px -12px var(--primary-glow); }
   .btn-primary:hover { filter: brightness(1.08); }
   .btn-ghost { background: var(--surface-2); color: var(--ink); border-color: var(--border); }
   .btn-ghost:hover { background: var(--surface-3); border-color: var(--border-strong); }

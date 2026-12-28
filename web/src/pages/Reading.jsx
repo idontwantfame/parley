@@ -7,6 +7,7 @@ import { Avatar, AvatarStack, Icon, Empty, TalkBar } from '../components/ui.jsx'
 import { fmtDateLong, fmtTime, fmtDuration, fmtMs, colorOf, meetingTitle } from '../lib/format.js';
 import Markdown from '../components/LazyMarkdown.jsx';
 import MeetingActions from '../components/meeting/MeetingActions.jsx';
+import SpeakerNamesPanel from '../components/meeting/SpeakerNamesPanel.jsx';
 import RecordingTranscript from '../components/meeting/RecordingTranscript.jsx';
 
 // Meeting ids are numeric; anything else in the URL is not a meeting (and
@@ -29,12 +30,47 @@ const STATUS_COPY = {
   },
 };
 
-function RetryBanner({ meeting, retry, outcome, onStarted }) {
+const speakingTurns = (n) => `${n} speaking turn${n === 1 ? '' : 's'}`;
+
+// A finished meeting can still lack recorded turns that failed to transcribe.
+// Older meetings have no count, only "not complete".
+function isIncomplete({ status, transcription_failures: failures, transcription_complete: complete }) {
+  return status === 'done' && (failures > 0 || (failures == null && complete === 0));
+}
+
+function incompleteCopy({ transcription_failures: failures }, canRetry) {
+  return {
+    title: 'Incomplete transcript',
+    body: `${failures > 0 ? speakingTurns(failures) : 'Some speaking turns'} could not be transcribed, so the transcript and the notes are incomplete.${
+      canRetry ? ' Retrying transcribes the recording again, replaces the notes and posts them to Discord.' : ''}`,
+  };
+}
+
+// Turns that never reached the disk: no retry can bring them back.
+function LostTurns({ count }) {
+  if (!(count > 0)) return null;
+  return (
+    <div className="card p-4 mt-8 border-l-2 flex items-start gap-3" style={{ borderColor: 'var(--error)' }}>
+      <Icon.Alert width={18} height={18} className="text-error shrink-0 mt-0.5" />
+      <p className="text-[13.5px] text-muted">{speakingTurns(count)} could not be recorded and {count === 1 ? 'is' : 'are'} missing from this meeting.</p>
+    </div>
+  );
+}
+
+// The raw audio of a meeting that failed or waits for speaker names is not kept forever.
+function AudioExpiry({ at }) {
+  if (!at) return null;
+  return <p className="text-[13px] text-muted mt-2">Its audio is deleted on {fmtDateLong(at)}.</p>;
+}
+
+function RetryBanner({ meeting, retry, outcome, onStarted, audioExpiresAt }) {
   const isAdmin = useIsAdmin();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
-  const copy = STATUS_COPY[meeting.status] || { title: 'Needs attention', body: `Status: ${meeting.status}.` };
   const canRetry = retry?.eligible && isAdmin;
+  const incomplete = isIncomplete(meeting);
+  const copy = incomplete ? incompleteCopy(meeting, canRetry)
+    : STATUS_COPY[meeting.status] || { title: 'Needs attention', body: `Status: ${meeting.status}.` };
 
   // The server answers 202 as soon as the retry is queued; progress is then
   // followed by the note's poller rather than one long blocking request.
@@ -57,12 +93,13 @@ function RetryBanner({ meeting, retry, outcome, onStarted }) {
         <div className="min-w-0 flex-1">
           <p className="text-[15px] font-semibold text-ink">{copy.title}</p>
           <p className="text-[13.5px] text-muted leading-relaxed mt-1">{copy.body}</p>
+          <AudioExpiry at={audioExpiresAt} />
           {meeting.import_error && <p className="text-[13px] text-error mt-2">{meeting.import_error}</p>}
           {!retry?.eligible && retry?.reason && <p className="text-[13px] text-error mt-2">{retry.reason}</p>}
           {retry?.eligible && !isAdmin && <p className="text-[13px] text-muted mt-2">Ask an admin to retry this meeting.</p>}
           {outcome && <p className="text-[13px] text-error mt-2" role="alert">{outcome}</p>}
           {err && <p className="text-[13px] text-error mt-2" role="alert">{err}</p>}
-          {isAdmin && <div className="mt-3.5 flex items-center gap-2">
+          {(incomplete ? canRetry : isAdmin) && <div className="mt-3.5 flex items-center gap-2">
             <button onClick={run} disabled={!canRetry || busy} className="btn btn-primary !py-2">
               {busy ? (
                 <span className="inline-flex items-center gap-2"><span className="h-3.5 w-3.5 rounded-full border-2 border-current border-t-transparent animate-spin" />Retrying…</span>
@@ -185,59 +222,6 @@ function MeetingNav({ neighbors }) {
   );
 }
 
-/* ── speakers of an imported recording ──────────────────────────────── */
-// Imported recordings label voices "Speaker 1", "Speaker 2"…; naming them here
-// applies to this recording only. Regenerating the summary puts the names
-// into the notes too.
-// `saved` lives in the note: the panel is re-created from the server's names
-// after a save, and the regenerate offer must survive that.
-function SpeakerNamesPanel({ meeting, attendees, saved, onSaved, canRegenerate, onRegenerate, onReload }) {
-  const [drafts, setDrafts] = useState(() => Object.fromEntries(attendees.map((a) => [a.user_id, a.display_name])));
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState(null);
-
-  async function save(event) {
-    event.preventDefault();
-    if (busy) return;
-    setBusy(true); setErr(null);
-    try {
-      const changed = attendees.filter((a) => (drafts[a.user_id] ?? '').trim() !== a.display_name);
-      for (const a of changed) await api.setSpeakerName(meeting.guild_id, a.user_id, (drafts[a.user_id] ?? '').trim());
-      if (changed.length) { onSaved(); onReload?.(); }
-    } catch (e) {
-      setErr(e?.message || 'Could not save the names.');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="mt-8 card p-5" aria-label="Speakers">
-      <h2 className="flex items-center gap-2 text-sm font-bold text-ink mb-1"><Icon.Users width={16} height={16} />Speakers</h2>
-      <p className="text-xs text-muted mb-4">Detected automatically. Name them to make the transcript readable; clear a name to go back to the label.</p>
-      <form onSubmit={save} className="space-y-2.5">
-        {attendees.map((a, i) => (
-          <label key={a.user_id} className="flex items-center gap-3">
-            <Avatar name={a.display_name} size={24} />
-            <span className="text-xs text-muted w-20 shrink-0">Voice {i + 1}</span>
-            <input className="input flex-1 !py-1.5" value={drafts[a.user_id] ?? ''} disabled={busy}
-              onChange={(e) => setDrafts((d) => ({ ...d, [a.user_id]: e.target.value }))} aria-label={`Name for voice ${i + 1}`} />
-          </label>
-        ))}
-        <div className="flex items-center gap-2 pt-1">
-          <button type="submit" className="btn btn-primary !py-1.5" disabled={busy}>{busy ? 'Saving…' : 'Save names'}</button>
-          {saved && canRegenerate && (
-            <button type="button" className="btn btn-ghost !py-1.5" onClick={onRegenerate}>
-              <Icon.Refresh width={14} height={14} />Regenerate notes with these names
-            </button>
-          )}
-        </div>
-        {err && <p className="text-xs text-error" role="alert">{err}</p>}
-      </form>
-    </section>
-  );
-}
-
 /* ── note document ────────────────────────────────────────────────────── */
 const PROGRESS_POLL_MS = 2500;
 // Polls with no progress and an unchanged status before giving up (~20 s): a
@@ -260,11 +244,14 @@ function useMeetingProgress(meeting, initial, onReload) {
     let timer;
     let idle = 0;
     let sawProgress = false;
-    function finish(message) {
-      if (watchingRef.current && message) setOutcome(message);
+    async function finish(message) {
+      const watched = watchingRef.current;
       watchingRef.current = false;
       setWatching(false);
-      onReload?.();
+      // Report a failure only next to fresh data: the retry of a finished
+      // meeting ends as "done" whether or not it helped.
+      await onReload?.();
+      if (watched && message && !watchingRef.current) setOutcome(message);
     }
     async function poll() {
       if (stop) return;
@@ -278,7 +265,11 @@ function useMeetingProgress(meeting, initial, onReload) {
         else if (sawProgress || ++idle >= IDLE_POLL_LIMIT) {
           return finish('The retry ended without fixing this meeting. Check the server log for details.');
         }
-      } catch { /* Retry after a temporary connection failure. */ }
+      } catch (e) {
+        // Deleted meanwhile: the reload says so. Anything else is a temporary
+        // connection failure, so go on.
+        if (!stop && e?.status === 404) return finish(null);
+      }
       if (!stop) timer = setTimeout(poll, PROGRESS_POLL_MS);
     }
     void poll();
@@ -333,7 +324,11 @@ function useRegeneration(meeting, initial, onReload) {
             return;
           }
           setRegen((current) => ({ ...current, progress: status.progress }));
-        } catch { /* A temporary disconnect should not end a running job. */ }
+        } catch (e) {
+          // Deleted meanwhile: the reload says so. A temporary disconnect
+          // should not end a running job.
+          if (!stop && e?.status === 404) { setRegen({ busy: false, err: null }); onReload?.(); return; }
+        }
       }
       if (!stop) timer = setTimeout(poll, REGEN_POLL_MS);
     }
@@ -399,7 +394,7 @@ function RegenerationProgress({ progress }) {
 }
 
 
-function SharedSpeakerReview({ meetingId, lines, seek, canApprove, onApproved }) {
+function SharedSpeakerReview({ meetingId, lines, seek, canApprove, onApproved, audioExpiresAt }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const speakers = new Map();
@@ -430,6 +425,7 @@ function SharedSpeakerReview({ meetingId, lines, seek, canApprove, onApproved })
       <p className="mt-1 text-sm text-muted">{canApprove
         ? 'Listen to a sample and name each voice you recognize. Blank names keep the current speaker labels.'
         : 'An admin needs to review the speakers before Parley generates the summary.'}</p>
+      <AudioExpiry at={audioExpiresAt} />
       {canApprove && (
         <form onSubmit={approve} className="mt-4 space-y-3">
           {[...speakers].map(([id, line]) => (
@@ -476,7 +472,8 @@ function Note({ data, onReload, focusLine, focusActions }) {
     return (attendees ?? []).filter((a) => a.user_id.startsWith(`shared-${meeting.id}-`) && !a.user_id.endsWith('-0'));
   }, [attendees, meeting.id, meeting.source, needsSpeakerReview]);
   const running = !!progress;
-  const isFailed = !running && !watching && ['transcription_failed', 'summary_failed', 'processing'].includes(meeting.status);
+  const settled = !running && !watching;
+  const isFailed = settled && ['transcription_failed', 'summary_failed', 'processing'].includes(meeting.status);
   const regen = useRegeneration(meeting, data.regenerate, onReload);
   const { start: startRegeneration } = regen;
   // Offer "Regenerate notes with these names" after a rename, until it's used.
@@ -519,12 +516,12 @@ function Note({ data, onReload, focusLine, focusActions }) {
       </header>
 
       {isAdmin && namedVoices.length > 0 && (
-        <SpeakerNamesPanel key={namedVoices.map((a) => `${a.user_id}=${a.display_name}`).join('|')}
-          meeting={meeting} attendees={namedVoices} saved={namesSaved} onSaved={() => setNamesSaved(true)}
+        <SpeakerNamesPanel meeting={meeting} attendees={namedVoices} saved={namesSaved} onSaved={() => setNamesSaved(true)}
           canRegenerate={!!data.regenerate?.eligible && !regen.busy && !regen.starting}
           onRegenerate={regenerateSummary} onReload={onReload} />
       )}
-      {isFailed && <RetryBanner meeting={meeting} retry={retry} outcome={outcome} onStarted={watchRetry} />}
+      <LostTurns count={meeting.lost_turns} />
+      {(isFailed || (settled && isIncomplete(meeting))) && <RetryBanner meeting={meeting} retry={retry} outcome={outcome} onStarted={watchRetry} audioExpiresAt={data.audioExpiresAt} />}
       {running && !regen.busy && <p className="card p-4 mt-8 text-sm text-muted" role="status"><ProgressText progress={progress} /></p>}
       {watching && !running && <p className="card p-4 mt-8 text-sm text-muted" role="status">Retry queued…</p>}
       {summary && meeting.status === 'done' &&
@@ -632,8 +629,8 @@ function Note({ data, onReload, focusLine, focusActions }) {
 
       <RecordingTranscript meetingId={meeting.id} lines={lines} originMs={playable ? data.audioOriginMs : null} focusLine={focusLine}
         beforeTranscript={needsSpeakerReview ? (seek) => <SharedSpeakerReview meetingId={meeting.id} lines={lines}
-          seek={seek} canApprove={isAdmin} onApproved={onReload} /> : undefined} />
-      {meeting.guild_id && <AskBox guildId={meeting.guild_id} meetingId={meeting.id} />}
+          seek={seek} canApprove={isAdmin} onApproved={onReload} audioExpiresAt={data.audioExpiresAt} /> : undefined} />
+      {meeting.guild_id && !needsSpeakerReview && <AskBox guildId={meeting.guild_id} meetingId={meeting.id} />}
       <MeetingNav neighbors={data.neighbors} />
     </article>
   );
@@ -709,11 +706,12 @@ export default function Reading() {
   const [reloadError, setReloadError] = useState(null);
   // The meeting carries its own guild, todos and prev/next neighbours, so this
   // page never depends on the server switcher (a deep link or reload into
-  // another server's meeting keeps working). `current` tags each request with
-  // the id it was made for so a slow response for the previous meeting can't
-  // replace the one now on screen.
+  // another server's meeting keeps working). Requests are numbered so that only
+  // the newest one counts: a slow response can't replace a newer one, or the
+  // meeting now on screen.
   const current = useRef(id);
   current.current = id;
+  const seq = useRef(0);
 
   // Deep links: #line-<utteranceId> opens the transcript at that line;
   // #action-items scrolls to the note's action items once it has loaded.
@@ -726,22 +724,29 @@ export default function Reading() {
     if (loaded && focusActions) document.getElementById('action-items')?.scrollIntoView({ block: 'start' });
   }, [loaded, focusActions]);
 
-  const reloadMeeting = useCallback(() => {
-    const forId = id;
-    api.meeting(forId)
-      .then((m) => { if (current.current === forId) { setData(m); setReloadError(null); } })
+  // Resolves once the note is up to date, or the failure is shown.
+  const reloadMeeting = useCallback(async () => {
+    if (current.current !== id) return; // asked for by the previous meeting
+    const mine = ++seq.current;
+    try {
+      const m = await api.meeting(id);
+      if (mine === seq.current) { setData(m); setReloadError(null); }
+    } catch (e) {
+      if (mine !== seq.current) return;
+      if (e?.status === 404) { setData(null); setError(e.message); return; } // deleted meanwhile
       // Keep showing what we have; say the refresh failed instead of hiding it.
-      .catch((e) => { if (current.current === forId) setReloadError(e?.message || 'Could not refresh this meeting.'); });
+      setReloadError(e?.message || 'Could not refresh this meeting.');
+    }
   }, [id]);
 
   useEffect(() => {
-    let stale = false;
+    const mine = ++seq.current;
     setError(null); setReloadError(null); setData(null);
     if (!validId) return undefined;
     api.meeting(id)
-      .then((m) => { if (!stale) setData(m); })
-      .catch((e) => { if (!stale) setError(e?.message || 'Failed to load meeting'); });
-    return () => { stale = true; };
+      .then((m) => { if (mine === seq.current) setData(m); })
+      .catch((e) => { if (mine === seq.current) setError(e?.message || 'Failed to load meeting'); });
+    return () => { seq.current += 1; };
   }, [id, validId]);
 
   if (!validId) return (

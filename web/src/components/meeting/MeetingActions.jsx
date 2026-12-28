@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../api.js';
 import { useIsAdmin } from '../../AuthContext.jsx';
@@ -8,27 +8,43 @@ import { useDismissable } from '../../hooks/useDismissable.js';
 import { useSingleFlight } from '../../hooks/useSingleFlight.js';
 
 const MERGED_SUMMARY_FAILED = 'The meetings were merged, but the new summary failed — use Regenerate summary.';
+const MERGE_UNKNOWN = 'The server did not answer in time, so the meetings may or may not have been merged. Check the transcript here, and again in a few minutes, before you retry.';
+
+// No answer from Parley itself: the connection broke, or a proxy in front of it
+// gave up waiting (the summary of a merge can take minutes).
+const isUnanswered = (e) => !e?.status || e.status === 502 || e.status === 504;
+
+const CANDIDATE_PAGE = 100; // the most the server sends at once
+const NOT_LOADED = { rows: null, error: null, cursor: null, busy: false };
 
 // Merge candidates: other meetings from this meeting's own server (never the
 // server-switcher's selection), loaded only when the merge picker opens and
-// again whenever `version` changes (after a failed merge).
+// again whenever `version` changes (after a failed merge). Newest first, a page
+// at a time; `cursor` is the meeting id the next page starts before.
 function useMergeCandidates(meeting, active, version) {
-  const [state, setState] = useState({ rows: null, error: null });
+  const [state, setState] = useState(NOT_LOADED);
+  const seq = useRef(0);
+  const load = useCallback(async (before) => {
+    const mine = ++seq.current;
+    setState((s) => ({ ...(before ? s : NOT_LOADED), error: null, busy: true }));
+    try {
+      const reply = await api.meetings(meeting.guild_id, { limit: CANDIDATE_PAGE, before });
+      if (mine !== seq.current) return;
+      const page = Array.isArray(reply) ? reply : [];
+      const list = page.filter((m) => m.id !== meeting.id && ((m.utterance_count ?? 1) > 0 || m.failed));
+      const cursor = page.length === CANDIDATE_PAGE ? page[page.length - 1].id : null;
+      setState((s) => ({ rows: [...(s.rows ?? []), ...list], error: null, cursor, busy: false }));
+    } catch (e) {
+      if (mine !== seq.current) return;
+      setState((s) => ({ ...s, rows: s.rows ?? [], error: e?.message || 'Could not load meetings.', busy: false }));
+    }
+  }, [meeting.id, meeting.guild_id]);
   useEffect(() => {
     if (!active) return undefined;
-    let stale = false;
-    setState({ rows: null, error: null });
-    api.meetings(meeting.guild_id)
-      .then((rows) => {
-        if (stale) return;
-        const list = (Array.isArray(rows) ? rows : [])
-          .filter((m) => m.id !== meeting.id && ((m.utterance_count ?? 1) > 0 || m.failed));
-        setState({ rows: list, error: null });
-      })
-      .catch((e) => { if (!stale) setState({ rows: [], error: e?.message || 'Could not load meetings.' }); });
-    return () => { stale = true; };
-  }, [meeting.id, meeting.guild_id, active, version]);
-  return state;
+    load();
+    return () => { seq.current += 1; };
+  }, [load, active, version]);
+  return { ...state, loadMore: () => load(state.cursor) };
 }
 
 function MenuItem({ onClick, disabled, danger = false, title, icon: IconC, children }) {
@@ -48,8 +64,7 @@ function MergePicker({ candidates, sources, busy, err, onToggle, onCancel, onMer
       <p className="text-sm font-semibold text-ink mb-2">Merge into this note</p>
       <div className="max-h-64 overflow-y-auto -mx-1 px-1 space-y-0.5">
         {candidates.rows === null && <p className="text-xs text-muted px-2 py-1.5">Loading meetings…</p>}
-        {candidates.error && <p className="text-xs text-error px-2 py-1.5">{candidates.error}</p>}
-        {candidates.rows?.length === 0 && !candidates.error && <p className="text-xs text-muted px-2 py-1.5">No other meetings to merge.</p>}
+        {candidates.rows?.length === 0 && !candidates.error && !candidates.cursor && <p className="text-xs text-muted px-2 py-1.5">No other meetings to merge.</p>}
         {others.map((m) => (
           <label key={m.id} className="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-surface-2 cursor-pointer text-sm">
             <input type="checkbox" className="pcheck h-4 w-4" checked={sources.has(m.id)} onChange={() => onToggle(m.id)} disabled={busy} />
@@ -57,6 +72,12 @@ function MergePicker({ candidates, sources, busy, err, onToggle, onCancel, onMer
             <span className="text-muted text-xs ml-auto shrink-0">{m.title ? fmtDateShort(m.started_at) : fmtTime(m.started_at)}</span>
           </label>
         ))}
+        {candidates.error && <p className="text-xs text-error px-2 py-1.5">{candidates.error}</p>}
+        {candidates.cursor && (
+          <button onClick={candidates.loadMore} disabled={busy || candidates.busy} className="btn btn-ghost !py-1.5 w-full">
+            {candidates.busy ? 'Loading…' : 'Load older meetings'}
+          </button>
+        )}
       </div>
       {err && <p className="text-xs text-error mt-2" role="alert">{err}</p>}
       <div className="flex items-center justify-end gap-2 mt-3">
@@ -108,13 +129,13 @@ export default function MeetingActions({ meeting, regenerate, regenerating, onRe
       await api.mergeMeetings(meeting.id, [...sources]);
       setMode(false); setSources(new Set()); onReload?.();
     } catch (e) {
-      // Whatever failed, the note and the candidate list may be stale now (a
-      // 502 means the merge itself went through): start over from fresh data.
+      // Whatever failed, the note and the candidate list may be stale now (the
+      // merge itself may have gone through): start over from fresh data.
       setSources(new Set());
       onReload?.();
-      if (e?.status === 502) {
+      if (e?.merged || isUnanswered(e)) {
         setMode(false);
-        setErr(MERGED_SUMMARY_FAILED);
+        setErr(e?.merged ? MERGED_SUMMARY_FAILED : MERGE_UNKNOWN);
       } else {
         setMode('pick');
         setCandidatesVersion((v) => v + 1);
@@ -142,7 +163,8 @@ export default function MeetingActions({ meeting, regenerate, regenerating, onRe
               <Icon.Download width={15} height={15} /> Download recording
             </a>
           )}
-          {hasAudio && isAdmin && (
+          {/* The server deletes the recording of a finished meeting only. */}
+          {hasAudio && isAdmin && meeting.status === 'done' && (
             <MenuItem onClick={deleteRecording} disabled={deleting} danger icon={Icon.Trash}>Delete recording</MenuItem>
           )}
           {isAdmin && (

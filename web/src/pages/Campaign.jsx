@@ -221,7 +221,7 @@ function Sessions({ sessions, unassigned, campaignId, isAdmin, onChange }) {
               {s.tldr && <p className="text-[13px] text-muted line-clamp-2 mt-0.5">{s.tldr}</p>}
             </Link>
             {isAdmin && (
-              <button className="opacity-0 group-hover:opacity-100 focus:opacity-100 text-muted hover:text-error transition"
+              <button className="opacity-0 group-hover:opacity-100 focus:opacity-100 [@media_(hover:none)]:opacity-100 text-muted hover:text-error transition"
                 title="Remove from campaign" aria-label={`Remove session ${s.number} from campaign`} onClick={() => move(s.id, null)}>
                 <Icon.X width={16} height={16} />
               </button>
@@ -346,7 +346,10 @@ export default function Campaign() {
       const d = await api.campaign(forId);
       if (current.current === forId) { setData(d); setError(null); }
     } catch (e) {
-      if (current.current === forId) setError(e?.message || 'Failed to load');
+      if (current.current !== forId) return;
+      // Deleted meanwhile: nothing left to show, or to poll for.
+      if (e?.status === 404) setData(null);
+      setError(e?.message || 'Failed to load');
     }
   }, [id, validId]);
   useEffect(() => { setData(null); setError(null); load(); }, [load]);

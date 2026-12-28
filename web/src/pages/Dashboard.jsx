@@ -5,7 +5,7 @@ import { useGuild } from '../GuildContext.jsx';
 import { useLive } from '../LiveContext.jsx';
 import { Page, PageHead, SectionHead } from '../components/Page.jsx';
 import { MeetingCard } from '../components/MeetingCard.jsx';
-import { LiveCard } from '../components/Live.jsx';
+import { LiveCard, LiveConnectionNotice } from '../components/Live.jsx';
 import { Sparkline, RankBars } from '../components/charts.jsx';
 import { Avatar, Icon, Empty } from '../components/ui.jsx';
 import { fmtHours, fmtCompact, fmtMs, colorOf } from '../lib/format.js';
@@ -54,6 +54,7 @@ export default function Dashboard() {
   const [agg, setAgg] = useState(null);
   const [todos, setTodos] = useState([]);
   const [error, setError] = useState(null);
+  const [version, setVersion] = useState(0); // bumped by Retry
 
   // Refetch when a live session ends (its notes become a new recent meeting),
   // without flashing the skeleton; only a server switch resets the page.
@@ -79,11 +80,12 @@ export default function Dashboard() {
       setTodos(Array.isArray(t) ? t : []);
     }).catch((e) => { if (!stale) setError(e?.message || 'Failed to load'); });
     return () => { stale = true; };
-  }, [guildId, endedCount]);
+  }, [guildId, endedCount, version]);
 
   if (!guildId) return <Page><Empty icon={Icon.Home} title="No server selected" body="Pick a Discord server from the switcher to see its dashboard." /></Page>;
-  if (error) return <Page><Empty icon={Icon.Home} title="Couldn't load dashboard" body={error} /></Page>;
-  if (!meetings || !agg) return <StatSkeleton />;
+  const loaded = meetings && agg;
+  if (error && !loaded) return <Page><Empty icon={Icon.Home} title="Couldn't load dashboard" body={error} /></Page>;
+  if (!loaded) return <StatSkeleton />;
 
   const { stats, leaderboard, timeline } = agg;
   const recent = meetings.slice(0, RECENT_SHOWN);
@@ -99,6 +101,15 @@ export default function Dashboard() {
         subtitle={`${stats.totalMeetings} meetings · ${stats.people} people · ${fmtCompact(stats.totalUtterances)} utterances captured`}
         actions={<Link to="/meetings" className="btn btn-ghost">All meetings <Icon.Arrow width={15} height={15} /></Link>}
       />
+
+      {/* A failed refresh keeps the last good data on screen. */}
+      {error && (
+        <p className="mb-5 text-sm text-error bg-error-soft rounded-sm px-3 py-2" role="alert">
+          Couldn't refresh the dashboard: {error}{' '}
+          <button type="button" className="underline" onClick={() => setVersion((v) => v + 1)}>Retry</button>
+        </p>
+      )}
+      <LiveConnectionNotice />
 
       {/* Live recordings in progress */}
       {live.length > 0 && (

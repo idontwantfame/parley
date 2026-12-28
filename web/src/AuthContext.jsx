@@ -30,6 +30,7 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [refreshError, setRefreshError] = useState(null);
+  const [signOutError, setSignOutError] = useState(null);
   // Whether /auth/me has answered once, so later failures don't blank the app.
   const settled = useRef(false);
 
@@ -77,6 +78,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const dismissRefreshError = useCallback(() => setRefreshError(null), []);
+  const dismissSignOutError = useCallback(() => setSignOutError(null), []);
 
   // Retry from the "can't reach the server" card: show the spinner while the
   // request is in flight instead of flashing the Login screen.
@@ -101,7 +103,14 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(async () => {
-    try { await api.logout(); } catch { /* ignore */ }
+    setSignOutError(null);
+    try {
+      await api.logout();
+    } catch (e) {
+      // The session is still valid, so leaving now would only look signed out.
+      // A 401 means that it had already ended.
+      if (e?.status !== 401) { setSignOutError(e?.message || 'Could not reach the server.'); return; }
+    }
     // Hard reset: drops all in-memory provider state (guilds, live polling,
     // meetings) and guarantees the cleared cookie takes effect everywhere.
     window.location.assign('/');
@@ -110,10 +119,10 @@ export function AuthProvider({ children }) {
   const value = useMemo(
     () => ({
       user, authEnabled, defaultPasswordActive, firstRunPasswordInLog, sso, passwordLogin, loading, error,
-      refreshError, dismissRefreshError, refresh, retry, login, logout,
+      refreshError, dismissRefreshError, signOutError, dismissSignOutError, refresh, retry, login, logout,
     }),
     [user, authEnabled, defaultPasswordActive, firstRunPasswordInLog, sso, passwordLogin, loading, error,
-      refreshError, dismissRefreshError, refresh, retry, login, logout],
+      refreshError, dismissRefreshError, signOutError, dismissSignOutError, refresh, retry, login, logout],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

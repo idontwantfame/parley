@@ -51,8 +51,10 @@ export default function Analytics() {
   );
 
   const { stats, leaderboard, timeline } = agg;
-  const totalDays = timeline.filter((t) => t.count > 0).length;
-  const avgPerActiveDay = totalDays ? (stats.totalMeetings / totalDays) : 0;
+  // The timeline covers the last 30 days, the totals cover everything.
+  const activeDays = timeline.filter((t) => t.count > 0).length;
+  const recentMeetings = timeline.reduce((sum, t) => sum + t.count, 0);
+  const avgPerActiveDay = activeDays ? recentMeetings / activeDays : 0;
   const talkRows = (showAll ? leaderboard : leaderboard.slice(0, 8)).map((p) => ({
     label: p.displayName, value: p.ms, display: fmtMs(p.ms), color: colorOf(p.displayName),
   }));
@@ -62,9 +64,10 @@ export default function Analytics() {
       <PageHead title="Analytics" subtitle="Talk-time, participation and meeting cadence across this server." />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <StatTile label="Total meetings" value={stats.totalMeetings} sub={`over ${totalDays} active days`} />
+        <StatTile label="Total meetings" value={stats.totalMeetings}
+          sub={`${recentMeetings} on ${activeDays} day${activeDays === 1 ? '' : 's'} in the last 30 days`} />
         <StatTile label="Total talk time" value={fmtHours(stats.totalTalkMs)} sub={`${fmtCompact(stats.totalUtterances)} utterances`} />
-        <StatTile label="Avg / active day" value={avgPerActiveDay.toFixed(1)} sub="meetings" />
+        <StatTile label="Avg / active day" value={avgPerActiveDay.toFixed(1)} sub="meetings, last 30 days" />
         <StatTile label="Action items" value={stats.todos.total} sub={`${stats.todos.open} open`} />
       </div>
 

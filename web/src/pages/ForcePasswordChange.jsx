@@ -7,7 +7,7 @@ import { Logo } from '../components/ui.jsx';
 // backend blocks the rest of the API (403 PASSWORD_CHANGE_REQUIRED) until this
 // is done, so this is a hard gate, not a dismissible nudge.
 export default function ForcePasswordChange() {
-  const { user, refresh, refreshError, logout } = useAuth();
+  const { user, refresh, refreshError, signOutError, logout } = useAuth();
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
@@ -72,6 +72,11 @@ export default function ForcePasswordChange() {
         <button onClick={logout} className="block mx-auto text-[12px] text-faint hover:text-muted mt-5">
           Sign out
         </button>
+        {signOutError && (
+          <p className="text-sm text-error bg-error-soft rounded-sm px-3 py-2 mt-3" role="alert">
+            Couldn't sign you out, so you are still signed in: {signOutError}
+          </p>
+        )}
       </div>
     </div>
   );

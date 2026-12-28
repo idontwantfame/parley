@@ -9,9 +9,12 @@ export function setUnauthorizedHandler(fn) { onUnauthorized = fn; }
 // page) so callers never see a raw "JSON.parse: unexpected character" error.
 async function responseError(r) {
   let message = r.status === 401 ? 'Not authenticated' : (r.statusText || `Request failed (${r.status})`);
-  try { const body = await r.json(); if (body?.error) message = body.error; } catch { /* non-JSON body */ }
+  let body = null;
+  try { body = await r.json(); if (body?.error) message = body.error; } catch { /* non-JSON body */ }
   const err = new Error(message);
   err.status = r.status;
+  // Only Parley itself says this: the merge is done, just its summary failed.
+  err.merged = Boolean(body?.merged);
   return err;
 }
 
@@ -74,7 +77,11 @@ export const api = {
   },
   live: (g) => fetch(`/api/guilds/${seg(g)}/live`).then(json),
   stopLive: (g, channelId) => fetch(`/api/guilds/${seg(g)}/live/${seg(channelId)}/stop`, { method: 'POST' }).then(json),
-  stats: (g) => fetch(`/api/guilds/${seg(g)}/stats`).then(json),
+  // Days are counted in the browser's time zone.
+  stats: (g) => {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return fetch(`/api/guilds/${seg(g)}/stats${tz ? `?tz=${encodeURIComponent(tz)}` : ''}`).then(json);
+  },
   meeting: (id) => fetch(`/api/meetings/${seg(id)}`).then(json),
   // Export URL for a download link/button (md or json). Not fetched via json().
   exportMeetingUrl: (id, format = 'md') => `/api/meetings/${seg(id)}/export?format=${encodeURIComponent(format)}`,

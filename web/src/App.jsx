@@ -1,5 +1,5 @@
 import { lazy, useEffect, useState } from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { createBrowserRouter, createRoutesFromElements, Route, RouterProvider, useRouteError } from 'react-router-dom';
 import { GuildProvider } from './GuildContext.jsx';
 import { SystemProvider, useSystem } from './SystemContext.jsx';
 import { AuthProvider, useAuth } from './AuthContext.jsx';
@@ -62,8 +62,36 @@ function useOnboarding(status) {
   return firstRun || (sticky && !connected);
 }
 
+// The router would show its own error page for a crash outside a page; hand the
+// error on to the app's ErrorBoundary instead.
+function RouteCrash() {
+  throw useRouteError();
+}
+
+const routes = createRoutesFromElements(
+  <Route element={<Layout />} errorElement={<RouteCrash />}>
+    <Route index element={<Dashboard />} />
+    <Route path="/live" element={<Live />} />
+    <Route path="/meetings" element={<Meetings />} />
+    <Route path="/meetings/:id" element={<Reading />} />
+    <Route path="/import" element={<Import />} />
+    <Route path="/campaigns" element={<Campaigns />} />
+    <Route path="/campaigns/:id" element={<Campaign />} />
+    <Route path="/action-items" element={<ActionItems />} />
+    <Route path="/analytics" element={<Analytics />} />
+    <Route path="/search" element={<Search />} />
+    <Route path="/commands" element={<Commands />} />
+    <Route path="/setup" element={<Setup />} />
+    <Route path="/account" element={<Account />} />
+    <Route path="*" element={<NotFound />} />
+  </Route>,
+);
+
 // Authenticated shell: onboarding gate + the routed dashboard.
 function Shell() {
+  // createBrowserRouter rather than <BrowserRouter>: only this kind can hold
+  // back a navigation (useLeaveGuard).
+  const [router] = useState(() => createBrowserRouter(routes));
   const { status, loading, error, refresh } = useSystem();
   const onboarding = useOnboarding(status);
   if (loading) return <Spinner />;
@@ -73,26 +101,7 @@ function Shell() {
   return (
     <GuildProvider>
       <LiveProvider>
-        <BrowserRouter>
-          <Routes>
-            <Route element={<Layout />}>
-              <Route index element={<Dashboard />} />
-              <Route path="/live" element={<Live />} />
-              <Route path="/meetings" element={<Meetings />} />
-              <Route path="/meetings/:id" element={<Reading />} />
-              <Route path="/import" element={<Import />} />
-              <Route path="/campaigns" element={<Campaigns />} />
-              <Route path="/campaigns/:id" element={<Campaign />} />
-              <Route path="/action-items" element={<ActionItems />} />
-              <Route path="/analytics" element={<Analytics />} />
-              <Route path="/search" element={<Search />} />
-              <Route path="/commands" element={<Commands />} />
-              <Route path="/setup" element={<Setup />} />
-              <Route path="/account" element={<Account />} />
-              <Route path="*" element={<NotFound />} />
-            </Route>
-          </Routes>
-        </BrowserRouter>
+        <RouterProvider router={router} />
       </LiveProvider>
     </GuildProvider>
   );

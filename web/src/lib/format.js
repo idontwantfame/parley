@@ -46,13 +46,19 @@ export function fmtTime(raw) {
   return d ? d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }) : '';
 }
 
+// Whole calendar days from `d` to today. Rounded, because a day on which the
+// clocks change has 23 or 25 hours.
+function daysAgo(d) {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((today - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+}
+
 /** Relative label for lists: time today, "Yesterday", weekday this week, else short date. */
 export function fmtRelative(raw) {
   const d = toDate(raw);
   if (!d) return '';
-  const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const days = Math.floor((start - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  const days = daysAgo(d);
   if (days <= 0) return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
   if (days === 1) return 'Yesterday';
   if (days < 7) return d.toLocaleDateString('en-US', { weekday: 'long' });
@@ -63,9 +69,7 @@ export function fmtRelative(raw) {
 export function bucketOf(raw) {
   const d = toDate(raw);
   if (!d) return 'Earlier';
-  const now = new Date();
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const days = Math.floor((start - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  const days = daysAgo(d);
   if (days <= 0) return 'Today';
   if (days === 1) return 'Yesterday';
   if (days < 7) return 'This week';

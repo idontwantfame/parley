@@ -67,8 +67,9 @@ export default function Onboarding() {
           )}
 
           <p className="text-[11px] text-faint leading-relaxed mt-5">
-            Credentials are written to your local <code className="text-muted">.env</code> and never leave this machine.
-            The dashboard binds to localhost only.
+            Credentials are written to the <code className="text-muted">.env</code> file on the machine that runs Parley
+            and are used only to connect to Discord. By default, only that machine can open the dashboard;{' '}
+            <code className="text-muted">WEB_UI_HOST</code> changes this.
           </p>
         </div>
       </div>

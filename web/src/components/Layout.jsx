@@ -31,6 +31,18 @@ function SessionRefreshNotice() {
   );
 }
 
+function SignOutNotice() {
+  const { signOutError, logout, dismissSignOutError } = useAuth();
+  if (!signOutError) return null;
+  return (
+    <div className="mx-4 sm:mx-6 mt-4 flex flex-wrap items-center gap-2 rounded-sm bg-error-soft px-3 py-2 text-xs text-error" role="alert">
+      <span className="min-w-0 flex-1">Couldn't sign you out, so you are still signed in: {signOutError}</span>
+      <button type="button" onClick={logout} className="underline">Try again</button>
+      <button type="button" onClick={dismissSignOutError} className="underline">Dismiss</button>
+    </div>
+  );
+}
+
 const NAV = [
   { to: '/', label: 'Dashboard', icon: Icon.Home, end: true },
   { to: '/live', label: 'Live', icon: Icon.Radio, live: true },
@@ -103,7 +115,7 @@ function UserMenu() {
           <Link to="/account" role="menuitem" className="nav-link !py-2" onClick={() => setOpen(false)}>
             <Icon.Settings width={16} height={16} />Account & users
           </Link>
-          <button role="menuitem" onClick={logout} className="nav-link !py-2 w-full !text-error">
+          <button role="menuitem" onClick={() => { setOpen(false); logout(); }} className="nav-link !py-2 w-full !text-error">
             <Icon.LogOut width={16} height={16} />Sign out
           </button>
         </div>
@@ -211,6 +223,7 @@ export default function Layout() {
 
         <main className="flex-1 overflow-y-auto">
           <SessionRefreshNotice />
+          <SignOutNotice />
           {/* Route pages are lazy-loaded; keep the shell visible meanwhile. A
               crashed page (or a chunk missing after an update) is contained
               here and cleared by navigating elsewhere. */}

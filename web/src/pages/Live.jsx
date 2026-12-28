@@ -1,12 +1,12 @@
 import { useGuild } from '../GuildContext.jsx';
 import { useLive } from '../LiveContext.jsx';
 import { Page, PageHead } from '../components/Page.jsx';
-import { LiveCard } from '../components/Live.jsx';
+import { LiveCard, LiveConnectionNotice } from '../components/Live.jsx';
 import { Icon, Empty } from '../components/ui.jsx';
 
 export default function Live() {
   const { guildId } = useGuild();
-  const { live, error } = useLive();
+  const { live } = useLive();
 
   if (!guildId) return <Page><Empty icon={Icon.Radio} title="No server selected" body="Pick a Discord server to see its live recordings." /></Page>;
 
@@ -23,9 +23,7 @@ export default function Live() {
         title="Live"
         subtitle={counts || 'Real-time view of in-progress recordings'}
       />
-      {error && (
-        <div className="mb-5 text-sm text-error bg-error-soft rounded-sm px-3 py-2">{error}</div>
-      )}
+      <LiveConnectionNotice />
       {live.length === 0 ? (
         <div className="card">
           <Empty

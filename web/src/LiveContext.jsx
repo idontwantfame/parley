@@ -61,10 +61,10 @@ export function LiveProvider({ children }) {
       if (mine !== seq.current) return;
       // A read-only/standalone server (401) or an older server without the live
       // endpoint (404) has no live data — treat as "nothing recording" rather
-      // than surfacing an error. Only real failures show a message.
-      apply(EMPTY);
-      if (e?.status === 401 || e?.status === 404) setError(null);
-      else setError(e?.message || null);
+      // than surfacing an error. After any other failure the recordings most
+      // likely go on: keep the last list and say that it may be out of date.
+      if (e?.status === 401 || e?.status === 404) { apply(EMPTY); setError(null); }
+      else setError(e?.message || 'Could not reach the server.');
     }
   }, [guildId, apply]);
 

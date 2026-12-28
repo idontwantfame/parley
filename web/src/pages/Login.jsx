@@ -21,13 +21,14 @@ function takeSsoError() {
   if (!code) return null;
   params.delete('authError');
   const rest = params.toString();
-  window.history.replaceState(null, '', `${window.location.pathname}${rest ? `?${rest}` : ''}`);
+  window.history.replaceState(null, '', `${window.location.pathname}${rest ? `?${rest}` : ''}${window.location.hash}`);
   return SSO_ERRORS[code] || 'Single sign-on failed. Please try again.';
 }
 
 function SsoButton({ label }) {
-  // Come back to the page the visitor was trying to open.
-  const returnTo = `${window.location.pathname}${window.location.search}` || '/';
+  // Come back to the page the visitor was trying to open, at the linked line.
+  const { pathname, search, hash } = window.location;
+  const returnTo = `${pathname}${search}${hash}` || '/';
   return (
     <a href={api.ssoLoginUrl(returnTo)} className="btn btn-primary !py-2.5 w-full justify-center no-underline">
       {label}
