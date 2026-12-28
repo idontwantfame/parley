@@ -73,7 +73,7 @@ const CONDENSE_FROM = 0.8; // of the limit: from here on, updates also shorten t
 const CONDENSE_TO = 0.7;
 const CONTEXT_JOURNAL_CHARS = 3500; // journal background given to the summarizer
 const SESSION_MATERIAL_CHARS = 6500; // transcript sent as-is up to this size
-const SESSION_NOTES_CHARS = 5600; // structured-notes budget for longer sessions
+const SESSION_NOTES_CHARS = 20_000; // topics of the notes given for a longer session
 
 const headingsOf = (text) => [...String(text || '').matchAll(/^##[ \t]+(.+?)[ \t]*$/gm)].map((m) => m[1]);
 const headingKey = (heading) => heading.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -124,6 +124,19 @@ function clipSection(section, limit) {
   return [...kept, OMITTED_ENTRIES].join('\n');
 }
 
+// How many characters of `budget` each text may use: short texts stay complete,
+// long ones share what is left.
+function fairShares(texts, budget) {
+  const shares = new Array(texts.length);
+  let remaining = budget;
+  const shortestFirst = texts.map((_, i) => i).sort((a, b) => texts[a].length - texts[b].length);
+  shortestFirst.forEach((index, rank) => {
+    shares[index] = Math.min(texts[index].length, Math.floor(remaining / (texts.length - rank)));
+    remaining -= shares[index];
+  });
+  return shares;
+}
+
 /**
  * The journal cut to about `budget` characters for a prompt without dropping
  * whole sections or cutting an entry in half: every '## ' section keeps its
@@ -134,13 +147,7 @@ export function trimJournal(journal, budget) {
   const text = (journal || '').trim();
   if (text.length <= budget) return text;
   const sections = text.split(/\n+(?=## )/).map((s) => s.trim()).filter(Boolean);
-  const limits = new Array(sections.length);
-  let remaining = budget - 2 * (sections.length - 1);
-  const smallestFirst = sections.map((_, i) => i).sort((a, b) => sections[a].length - sections[b].length);
-  smallestFirst.forEach((index, rank) => {
-    limits[index] = Math.min(sections[index].length, Math.floor(remaining / (sections.length - rank)));
-    remaining -= limits[index];
-  });
+  const limits = fairShares(sections, budget - 2 * (sections.length - 1));
   return sections.map((section, i) => clipSection(section, limits[i])).join('\n\n');
 }
 
@@ -178,6 +185,19 @@ function clipMiddle(text, budget) {
   return `${head.slice(0, head.lastIndexOf('\n') + 1 || head.length).trimEnd()}${marker}${tail.slice(tail.indexOf('\n') + 1)}`;
 }
 
+// Cut after a whole word.
+function clipText(text, limit) {
+  if (text.length <= limit) return text;
+  const cut = text.slice(0, Math.max(0, limit - 1));
+  return `${cut.slice(0, cut.lastIndexOf(' ') + 1 || cut.length).trimEnd()}…`;
+}
+
+function topicLines(topics) {
+  const lines = topics.map(({ title, points }) => `- ${title}: ${(points ?? []).join(' ')}`);
+  const shares = fairShares(lines, SESSION_NOTES_CHARS - lines.length); // one line end each
+  return lines.map((line, i) => clipText(line, shares[i])).join('\n');
+}
+
 function boundedSessionMaterial(utterances, notes, attendees) {
   const transcript = buildTranscript(toPipelineUtterances(utterances), attendees);
   if (transcript.length <= SESSION_MATERIAL_CHARS) return { transcript };
@@ -185,11 +205,7 @@ function boundedSessionMaterial(utterances, notes, attendees) {
   // No structured notes to condense (e.g. a schema-less model returned none):
   // the opening and the ending of the session still beat skipping it forever.
   if (!topics.length) return { transcript: clipMiddle(transcript, SESSION_MATERIAL_CHARS) };
-  const maxPerTopic = Math.max(1, Math.floor(SESSION_NOTES_CHARS / topics.length));
-  return {
-    sessionNotesOnly: true,
-    transcript: topics.map(({ title, points }) => `- ${title}: ${(points ?? []).join(' ')}`.slice(0, maxPerTopic)).join('\n'),
-  };
+  return { sessionNotesOnly: true, transcript: topicLines(topics) };
 }
 
 function journalLimit({ summarizerProvider, summarizerFallbackProvider }) {

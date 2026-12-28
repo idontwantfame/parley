@@ -393,6 +393,38 @@ test('a long session without topics still folds, from a clipped transcript', asy
   assert.ok(db.getMeeting(id).journaled_at);
 });
 
+// Folds a long session with these topics; returns what the model was given of them.
+async function foldedTopics(topics) {
+  const db = openDb(':memory:');
+  const cid = db.createCampaign({ guildId: 'g', name: 'C' });
+  db.linkCampaignChannel(cid, { guildId: 'g', channelId: 'vc' });
+  const lines = Array.from({ length: 300 }, (_, i) => `line ${i} ${'words '.repeat(6)}`);
+  const id = session(db, { startedAt: '2026-01-01T19:00:00Z', lines });
+  db.saveSummary(id, { tldr: 'They fought', topics, decisions: [], openQuestions: [], actionItems: [] }, [], 'fake');
+  const s = recorder();
+  await catchUpJournal(db, cid, { cfg: CFG, summarizer: s });
+  return s.prompts[0].split('<session_material>\n')[1].split('\n</session_material>')[0];
+}
+
+test('the journal gets every topic of a long session in full', async () => {
+  const topics = Array.from({ length: 99 }, (_, i) => ({
+    title: `Scene ${i}`, points: [`${'They searched another room. '.repeat(4)}`.trim(), `They found item ${i}.`],
+  }));
+  const material = await foldedTopics(topics);
+  assert.equal(material.split('\n').length, 99);
+  for (let i = 0; i < 99; i++) assert.ok(material.includes(`They found item ${i}.`), `item ${i}`);
+});
+
+test('topics that are too long together are shortened at a word, and short ones stay whole', async () => {
+  const long = Array.from({ length: 60 }, (_, i) => ({ title: `Long ${i}`, points: ['dungeon '.repeat(100).trim()] }));
+  const material = await foldedTopics([...long, { title: 'Ending', points: ['The house let them go.'] }]);
+  const lines = material.split('\n');
+  assert.equal(lines.length, 61);
+  assert.ok(material.length <= 20_000, `${material.length} characters`);
+  assert.equal(lines.at(-1), '- Ending: The house let them go.');
+  assert.ok(lines.slice(0, 60).every((line) => line.endsWith(' dungeon…')), lines[0].slice(-30));
+});
+
 test('catchUpJournal reports partial progress when a later session fails', async () => {
   const db = openDb(':memory:');
   const cid = db.createCampaign({ guildId: 'g', name: 'C' });
