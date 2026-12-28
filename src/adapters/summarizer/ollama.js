@@ -2,7 +2,7 @@ import { NOTES_SCHEMA } from './gemini.js';
 import { normalizeNotes, summaryPrompt } from './notes.js';
 import { isInOtherScript, languageReminder, summaryLanguageInstruction } from './languages.js';
 import { translateNotes } from './translate-notes.js';
-import { mergeSameTasks, TASK_GROUPS_SCHEMA } from './merge-tasks.js';
+import { mergeSameTasks } from './merge-tasks.js';
 import { withRetry } from './errors.js';
 import { fetchWithTimeouts } from '../http.js';
 import { streamOllamaChat, FIRST_TOKEN_TIMEOUT_MS, IDLE_TIMEOUT_MS } from './ollama-stream.js';
@@ -91,8 +91,7 @@ function combineNotes(parts, tldr) {
     topics: [...topics.values()].map(({ title, points }) => ({ title, points: uniqueBy(points, noteKey) })),
     decisions: uniqueBy(parts.flatMap((part) => part.decisions), noteKey),
     openQuestions: uniqueBy(parts.flatMap((part) => part.openQuestions), noteKey),
-    actionItems: uniqueBy(parts.flatMap((part) => part.actionItems), ({ assignee, task }) =>
-      JSON.stringify([noteKey(assignee || ''), noteKey(task)])),
+    actionItems: mergeSameTasks(parts.flatMap((part) => part.actionItems)),
   };
 }
 
@@ -237,9 +236,7 @@ export class OllamaSummarizer {
       ));
       onProgress?.({ durationMs: Math.round(performance.now() - started) });
     }
-    const notes = combineNotes(parts, await this.combineOverviews(parts, meta, onProgress));
-    const actionItems = await mergeSameTasks(notes.actionItems, (prompt) => this.structuredResponse(prompt, TASK_GROUPS_SCHEMA, PART_TOKENS));
-    return { ...notes, actionItems };
+    return combineNotes(parts, await this.combineOverviews(parts, meta, onProgress));
   }
 
   // `answerChars`: how long the answer may become, for more than a short one.
