@@ -1,6 +1,7 @@
 # Optional speaker detection for imported recordings: WhisperX alignment +
 # pyannote diarization (torch, several GB). Installed only in the *-full
-# sidecar image (Dockerfile build arg WITH_DIARIZATION=1), or locally with
+# sidecar image (Dockerfile build arg WITH_DIARIZATION=1, in the versions of
+# requirements-diarize.lock.txt), or locally with
 #   pip install -r requirements-diarize.txt
 # It also needs HF_TOKEN; see whisperx_backend.py.
 -r requirements.txt

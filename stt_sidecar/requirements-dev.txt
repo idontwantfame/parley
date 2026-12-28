@@ -1,0 +1,4 @@
+# For the sidecar's tests; not part of the images. whisperx and torch are faked.
+-r requirements.txt
+pytest>=8.0.0
+httpx>=0.27.0

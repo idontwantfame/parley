@@ -18,6 +18,21 @@ services:
       # whenever the sidecar is reachable from anything else (published port,
       # another host, a shared Docker network).
       STT_API_KEY: ${STT_API_KEY:-}
+      # Optional settings from .env, described in .env.example. Unset or empty
+      # means the default. A new sidecar setting must be added here as well.
+      STT_DEVICE: ${STT_DEVICE:-auto}
+      STT_COMPUTE: ${STT_COMPUTE:-auto}
+      STT_BATCH_SIZE: ${STT_BATCH_SIZE:-}
+      STT_MAX_CONCURRENCY: ${STT_MAX_CONCURRENCY:-}
+      STT_MAX_QUEUE: ${STT_MAX_QUEUE:-}
+      STT_QUEUE_WAIT_SECONDS: ${STT_QUEUE_WAIT_SECONDS:-}
+      STT_UPLOAD_IDLE_SECONDS: ${STT_UPLOAD_IDLE_SECONDS:-}
+      STT_MAX_UPLOAD_BYTES: ${STT_MAX_UPLOAD_BYTES:-}
+      STT_MAX_AUDIO_SECONDS: ${STT_MAX_AUDIO_SECONDS:-}
+      STT_MAX_DIARIZE_SECONDS: ${STT_MAX_DIARIZE_SECONDS:-}
+      # Speaker detection (the *-full image only).
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-}
     # Least privilege: no setuid escalation, no Linux capabilities except what
     # the entrypoint needs to chown /models and drop to uid 10001 (setpriv).
     security_opt:
@@ -72,6 +87,9 @@ services:
       # The sidecar's optional access key (see the sidecar service above); set
       # STT_API_KEY in .env (or from the dashboard) to use the same value.
       STT_API_KEY: ${STT_API_KEY:-}
+      # Only the sidecar uses the Hugging Face token; this hides the one that
+      # env_file would hand to the bot.
+      HF_TOKEN: ""
       DATA_DIR: /data
       WEB_UI: "1"
       WEB_UI_PORT: "3000"
@@ -92,6 +110,16 @@ services:
       - parley-data:/data
       # Optional: expose the default export folder directly on the host.
       # - ./exports:/data/exports
+    # Unhealthy: the dashboard does not answer, the database cannot be read or
+    # the data folder is not writable. Shown by `docker compose ps`; Compose does
+    # not restart the bot for it. Images without /healthz answer it with the
+    # dashboard's start page and count as healthy.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     # Dashboard reachable at http://127.0.0.1:3000 on the HOST only.
     ports:
       - "127.0.0.1:3000:3000"

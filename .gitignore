@@ -8,7 +8,8 @@ pnpm-debug.log*
 
 # Environment & credentials
 .env
-.env.*.local
+.env.*
+!.env.example
 credentials.json
 token.json
 
@@ -53,8 +54,11 @@ logs/
 # v2
 data/
 audio/
+imports/
 exports/
+backups/
 *.db
+*.db.*
 *.db-shm
 *.db-wal
 __pycache__/

@@ -11,7 +11,11 @@
 # compose network or a trusted LAN: anyone who reaches it can make it transcribe
 # (CPU/GPU time, uploads up to STT_MAX_UPLOAD_BYTES). Other limits:
 # STT_MAX_CONCURRENCY, STT_MAX_QUEUE, STT_MAX_DIARIZE_SECONDS (see server.py).
-FROM python:3.12-slim-bookworm
+#
+# The digest covers all platforms. To update: change the version and take the
+# "Digest:" of `docker buildx imagetools inspect python:<version>-slim-bookworm`.
+# CI tests with the same Python version (.github/workflows/ci.yml).
+FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/models \
@@ -25,15 +29,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY stt_sidecar/requirements.txt stt_sidecar/requirements-diarize.txt ./
+COPY stt_sidecar/requirements.lock.txt stt_sidecar/requirements-diarize.lock.txt ./
 # WITH_DIARIZATION=1 builds the *-full image: WhisperX + pyannote (torch,
 # several GB) for optional speaker detection, plus the NLTK sentence splitter
-# WhisperX alignment would otherwise download at runtime. The default (0)
-# installs exactly what it always did.
+# WhisperX alignment would otherwise download at runtime. Both install the exact
+# versions of a lock file (see requirements.txt), checked against its hashes.
 ARG WITH_DIARIZATION=0
 RUN case "$WITH_DIARIZATION" in \
-      0) pip install --no-cache-dir -r requirements.txt ;; \
-      1) pip install --no-cache-dir -r requirements-diarize.txt \
+      0) pip install --no-cache-dir --require-hashes -r requirements.lock.txt ;; \
+      1) pip install --no-cache-dir --require-hashes -r requirements-diarize.lock.txt \
          && python -m nltk.downloader -d /usr/local/share/nltk_data punkt_tab ;; \
       *) echo "WITH_DIARIZATION must be 0 or 1, got '$WITH_DIARIZATION'" >&2; exit 1 ;; \
     esac

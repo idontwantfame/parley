@@ -5,64 +5,154 @@ on:
     branches: [master]
   workflow_dispatch:
 
+# Read-only for every job; the two jobs that push ask for more themselves.
 permissions:
   contents: read
-  packages: write
 
+# One run at a time, and never cancelled: stopping a run halfway could leave the
+# `latest` tags on different commits. GitHub keeps only the newest waiting run,
+# so commits in between are skipped.
 concurrency:
   group: publish-parley-images
-  cancel-in-progress: true
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/idontwantfame
 
 jobs:
-  # The same Node and sidecar tests as CI; nothing is published unless they pass.
+  # The same tests as CI; nothing is published unless they pass.
   tests:
     if: github.repository == 'idontwantfame/parley' && github.ref == 'refs/heads/master'
     uses: ./.github/workflows/ci.yml
 
+  # Build each image for each platform, start it, and push it under its own tag
+  # (sha-<commit>[-full]-<platform>).
   publish:
+    name: ${{ matrix.package }}${{ matrix.tag_suffix }} (${{ matrix.arch }})
     needs: [tests]
     if: github.repository == 'idontwantfame/parley' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - package: parley
+            service: bot
             dockerfile: Dockerfile
+            arch: amd64
+            runner: ubuntu-latest
+          - package: parley
+            service: bot
+            dockerfile: Dockerfile
+            arch: arm64
+            runner: ubuntu-24.04-arm
           - package: parley-sidecar
+            service: sidecar
             dockerfile: stt_sidecar/Dockerfile
+            arch: amd64
+            runner: ubuntu-latest
+          - package: parley-sidecar
+            service: sidecar
+            dockerfile: stt_sidecar/Dockerfile
+            arch: arm64
+            runner: ubuntu-24.04-arm
           # Optional speaker detection (WhisperX + torch, several GB) gets its
           # own tags (:latest-full, :sha-<sha>-full) so the default stays small.
           - package: parley-sidecar
+            service: sidecar
             dockerfile: stt_sidecar/Dockerfile
+            arch: amd64
+            runner: ubuntu-latest
             tag_suffix: -full
             build_arg: WITH_DIARIZATION=1
+    env:
+      IMAGE: ${{ matrix.package }}:sha-${{ github.sha }}${{ matrix.tag_suffix }}-${{ matrix.arch }}
+      SERVICE: ${{ matrix.service }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Sign in to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Free disk space for the large image
         # The torch/CUDA wheels need more room than a fresh runner leaves free.
         if: matrix.tag_suffix == '-full'
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-      - name: Build and publish
+      - name: Build
         env:
-          PACKAGE: ${{ matrix.package }}
           DOCKERFILE: ${{ matrix.dockerfile }}
-          TAG_SUFFIX: ${{ matrix.tag_suffix }}
           BUILD_ARG: ${{ matrix.build_arg }}
         run: |
           set -euo pipefail
-          image="ghcr.io/idontwantfame/$PACKAGE"
           build_args=()
           if [ -n "$BUILD_ARG" ]; then build_args+=(--build-arg "$BUILD_ARG"); fi
           docker build --file "$DOCKERFILE" "${build_args[@]}" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --tag "$image:sha-$GITHUB_SHA$TAG_SUFFIX" --tag "$image:latest$TAG_SUFFIX" .
-          docker push "$image:sha-$GITHUB_SHA$TAG_SUFFIX"
-          docker push "$image:latest$TAG_SUFFIX"
+            --tag "$REGISTRY/$IMAGE" .
+      - name: Start the image and wait until it is healthy
+        # As an operator would: with docker-compose.yml, its health check and an
+        # empty .env.
+        run: |
+          set -euo pipefail
+          touch .env
+          export PARLEY_BOT_IMAGE="$REGISTRY/$IMAGE" PARLEY_SIDECAR_IMAGE="$REGISTRY/$IMAGE"
+          if ! docker compose up --detach --no-deps --pull never --wait --wait-timeout 180 "$SERVICE"; then
+            docker compose logs "$SERVICE"
+            exit 1
+          fi
+          case "$IMAGE" in
+            parley:*)
+              # The dashboard's start page would also answer with 200.
+              docker compose exec -T bot node -e \
+                "fetch('http://127.0.0.1:3000/healthz').then((r) => r.json()).then((body) => process.exit(body.status === 'ok' ? 0 : 1))" ;;
+            *-full-*)
+              # /health does not load the speaker detection packages.
+              docker compose exec -T --user stt sidecar python -c "import whisperx.diarize" ;;
+          esac
+          docker compose down --volumes
+      - name: Push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$REGISTRY/$IMAGE"
+
+  # Only after every build succeeded: join the platforms of each image under
+  # sha-<commit>, then move all `latest` tags to this commit.
+  latest:
+    name: Release tags
+    needs: [publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Sign in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Join the platforms of each image
+        run: |
+          set -euo pipefail
+          join() { # join <package> <tag suffix> <platform>...
+            local tag="$REGISTRY/$1:sha-$GITHUB_SHA$2" sources=() found
+            for arch in "${@:3}"; do sources+=("$tag-$arch"); done
+            docker buildx imagetools create --tag "$tag" "${sources[@]}"
+            found="$(docker buildx imagetools inspect "$tag" --format '{{range .Manifest.Manifests}}{{.Platform.Architecture}} {{end}}')"
+            echo "$tag: $found"
+            for arch in "${@:3}"; do [[ " $found" == *" $arch "* ]]; done
+          }
+          join parley "" amd64 arm64
+          join parley-sidecar "" amd64 arm64
+          join parley-sidecar -full amd64
+      - name: Move the latest tags
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --tag "$REGISTRY/parley:latest" "$REGISTRY/parley:sha-$GITHUB_SHA"
+          docker buildx imagetools create --tag "$REGISTRY/parley-sidecar:latest" "$REGISTRY/parley-sidecar:sha-$GITHUB_SHA"
+          docker buildx imagetools create --tag "$REGISTRY/parley-sidecar:latest-full" "$REGISTRY/parley-sidecar:sha-$GITHUB_SHA-full"

@@ -3,6 +3,8 @@
 .github
 node_modules
 exports
+imports
+backups
 web/node_modules
 web/dist
 stt_sidecar/.venv
@@ -11,8 +13,9 @@ stt_sidecar/.pytest_cache
 
 # Secrets & local data
 .env
-.env.*.local
+.env.*
 *.db
+*.db.*
 *.db-shm
 *.db-wal
 data/
