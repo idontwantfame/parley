@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node --env-file=.env src/index.js",
     "postinstall": "node -e \"import('./scripts/patch-discord-voice.mjs').catch((e) => { if (e.code !== 'ERR_MODULE_NOT_FOUND') throw e; })\"",
-    "test": "node --env-file-if-exists=.env --test",
+    "test": "node --import ./test/setup.mjs --test \"test/**/*.test.js\"",
+    "test:coverage": "node --import ./test/setup.mjs --test --experimental-test-coverage --test-coverage-include=\"src/**/*.js\" \"test/**/*.test.js\"",
     "sidecar": "stt_sidecar/.venv/bin/python stt_sidecar/server.py",
     "make:art": "node scripts/make-brand-art.mjs",
     "web": "node --env-file-if-exists=.env scripts/web-standalone.mjs",
@@ -17,7 +18,7 @@
   },
   "license": "ISC",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.20.0"
   },
   "dependencies": {
     "@discordjs/opus": "^0.10.0",

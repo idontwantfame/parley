@@ -17,7 +17,7 @@ import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { config, DEFAULT_OLLAMA_URL, resolveEnvFile } from '../config/env.js';
+import { config, DEFAULT_OLLAMA_URL, DEFAULT_STT_URL, resolveEnvFile, withoutTrailingSlashes } from '../config/env.js';
 
 // provider -> { env: ENV_VAR_NAME, apply(config, value) }
 // Covers summarizer keys (gemini/openai/opencode/openrouter); openai's key is
@@ -34,7 +34,7 @@ const PROVIDER_SECRETS = {
 const CONNECTION_SETTINGS = {
   discordToken: { env: 'DISCORD_TOKEN', secret: true, apply: (c, v) => { c.discordToken = v; } },
   discordClientId: { env: 'DISCORD_CLIENT_ID', secret: false, apply: (c, v) => { c.discordClientId = v; } },
-  sttUrl: { env: 'STT_URL', secret: false, apply: (c, v) => { c.sttUrl = v || 'http://127.0.0.1:8000'; } },
+  sttUrl: { env: 'STT_URL', secret: false, apply: (c, v) => { c.sttUrl = v || DEFAULT_STT_URL; } },
   ollamaUrl: { env: 'OLLAMA_URL', secret: false, apply: (c, v) => { c.ollama = { ...c.ollama, url: v || DEFAULT_OLLAMA_URL }; } },
   // The sidecar's optional shared access key (write-only; '' removes it).
   sttApiKey: { env: 'STT_API_KEY', secret: true, apply: (c, v) => { c.sttApiKey = v; } },
@@ -72,7 +72,8 @@ export function formatEnvValue(value) {
 
 /**
  * Upsert `KEY=value` in a .env file's text, preserving everything else. If the
- * key exists (even commented/empty) it's replaced in place; otherwise appended.
+ * key exists (even empty) it's replaced in place; otherwise appended. Further
+ * lines of the same key are removed: the last one would win at the next start.
  * An empty value removes the key, so a default from the environment (e.g.
  * docker-compose's STT_URL) applies again instead of being overridden by KEY=.
  */
@@ -81,10 +82,15 @@ export function upsertEnvLine(text, key, value) {
   // Escape regex metacharacters in the key so a future non-identifier key can't
   // corrupt the match (keys are hardcoded today, but this keeps it safe).
   const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (!safe) return text.replace(new RegExp(`^${escapedKey}=.*(?:\\r?\\n|$)`, 'gm'), '');
-  const line = `${key}=${formatEnvValue(safe)}`;
-  const re = new RegExp(`^${escapedKey}=.*$`, 'm');
-  if (re.test(text)) return text.replace(re, () => line);
+  const lines = new RegExp(`^[ \\t]*(?:export[ \\t]+)?${escapedKey}[ \\t]*=.*(?:\\r?\\n|$)`, 'gm');
+  const line = safe ? `${key}=${formatEnvValue(safe)}` : '';
+  let first = true;
+  const updated = text.replace(lines, (old) => {
+    const keep = first && line;
+    first = false;
+    return keep ? line + (/\r?\n$/.exec(old)?.[0] ?? '') : '';
+  });
+  if (!first || !line) return updated;
   const sep = text.length && !text.endsWith('\n') ? '\n' : '';
   return `${text}${sep}${line}\n`;
 }
@@ -264,7 +270,8 @@ function normalizeConnectionValue(key, raw) {
   const trimmed = String(raw ?? '').trim();
   assertEnvSafe(trimmed);
   if (key === 'sttUrl') assertSttUrlSafe(trimmed);
-  const value = key === 'ollamaUrl' ? normalizeOllamaUrl(trimmed) : trimmed;
+  const value = key === 'ollamaUrl' ? normalizeOllamaUrl(trimmed)
+    : key === 'sttUrl' ? withoutTrailingSlashes(trimmed) : trimmed;
   formatEnvValue(value);
   return value;
 }

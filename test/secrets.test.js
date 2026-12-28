@@ -9,11 +9,19 @@ import { join } from 'node:path';
 import {
   upsertEnvLine, setProviderKey, secretStatus, isSecretProvider, connectionStatus, setConnection, redactUrl, resolvesToBlockedHost,
 } from '../src/store/secrets.js';
+import { resolveSttUrl } from '../src/config/env.js';
 
 test('upsertEnvLine replaces an existing key in place', () => {
   const text = 'A=1\nGEMINI_API_KEY=old\nB=2\n';
   const out = upsertEnvLine(text, 'GEMINI_API_KEY', 'new');
   assert.equal(out, 'A=1\nGEMINI_API_KEY=new\nB=2\n');
+});
+
+test('upsertEnvLine leaves one line for a key that was there twice', () => {
+  const text = 'STT_API_KEY=a\nB=2\nSTT_API_KEY=b\nexport STT_API_KEY=c\n STT_API_KEY = d\nMY_STT_API_KEY=x\n# STT_API_KEY=e\n';
+  const kept = 'B=2\nMY_STT_API_KEY=x\n# STT_API_KEY=e\n';
+  assert.equal(upsertEnvLine(text, 'STT_API_KEY', 'new'), `STT_API_KEY=new\n${kept}`);
+  assert.equal(upsertEnvLine(text, 'STT_API_KEY', ''), kept);
 });
 
 test('upsertEnvLine replaces an empty/commented-style key', () => {
@@ -299,4 +307,15 @@ test('the sidecar access key is write-only: set, reported only as present, and c
   assert.equal(cleared.sttApiKeySet, false);
   assert.doesNotMatch(readFileSync(envPath, 'utf8'), /STT_API_KEY/);
   assert.equal(connectionStatus({}).sttApiKeySet, false);
+});
+
+test('a trailing slash in the STT URL is dropped, so requests do not go to //transcribe', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'parley-stt-url-'));
+  const env = { gemini: {}, openai: {}, opencode: {}, openrouter: {}, ollama: {}, sttUrl: '' };
+  const status = await setConnection({ sttUrl: 'http://10.0.0.5:8000//' }, { env, envPath: join(dir, '.env') });
+  assert.equal(status.sttUrl.value, 'http://10.0.0.5:8000');
+  assert.equal(env.sttUrl, 'http://10.0.0.5:8000');
+  assert.equal(readFileSync(join(dir, '.env'), 'utf8'), 'STT_URL=http://10.0.0.5:8000\n');
+  assert.equal(resolveSttUrl({ STT_URL: 'http://sidecar:8000/' }), 'http://sidecar:8000');
+  assert.equal(resolveSttUrl({}), 'http://127.0.0.1:8000');
 });

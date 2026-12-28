@@ -3,7 +3,7 @@
 // it and paste their Discord credentials), and the bot starts as soon as creds
 // are available — either from the environment now, or saved later via the UI.
 import { join } from 'node:path';
-import { config, hasDiscordCreds } from './config/env.js';
+import { config, hasDiscordCreds, resolveWebPort } from './config/env.js';
 import { openDb } from './store/db.js';
 import { anyGuildUsesSidecar } from './store/config.js';
 import { reconcileOnBoot, sweepAudio } from './store/reconcile.js';
@@ -18,7 +18,7 @@ const audioRoot = join(config.dataDir, 'audio');
 // Boot housekeeping BEFORE anything starts, so a crash mid-pipeline is recovered
 // even in web-only mode (no Discord creds): orphaned meetings become retryable
 // and stale audio dirs are swept. Best-effort — never block startup on it.
-const audioOptions = { retentionDays: config.audioRetentionDays };
+const audioOptions = { retentionDays: config.audioRetentionDays, failedRetentionDays: config.failedAudioRetentionDays };
 await reconcileOnBoot(db, audioRoot, audioOptions).catch((e) => console.warn('[reconcile] skipped:', e.message));
 function runMeetingRetention() {
   if (config.meetingRetentionDays > 0) {
@@ -44,10 +44,10 @@ const sidecar = new SidecarController({ sttUrl: () => config.sttUrl });
 const webEnabled = process.env.WEB_UI !== '0' && process.env.WEB_UI !== 'false';
 let webServer = null;
 if (webEnabled) {
-  const port = Number(process.env.WEB_UI_PORT) || 3000;
+  const { port, maxAttempts } = resolveWebPort();
   const host = process.env.WEB_UI_HOST || '127.0.0.1';
   try {
-    const server = await startWebServer({ db, bot, sidecar, port, host });
+    const server = await startWebServer({ db, bot, sidecar, port, host, maxAttempts });
     webServer = server;
     const bound = server.address().port;
     console.log(`[web] dashboard on http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${bound}`);
