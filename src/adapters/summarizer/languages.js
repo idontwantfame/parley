@@ -62,15 +62,17 @@ const OWN_LETTERS = {
 };
 const LATIN_LETTERS = /[\p{Script=Latin}\p{Script=Common}]/u;
 const MIN_OTHER_LETTERS = 4; // a symbol or an abbreviation is not a language
+const MIN_OTHER_SHARE = 0.25; // less than that is a name or a quoted word
 
 /**
- * True when at least half of a text is in an alphabet that `language` is not
- * written in. Notes in the wrong language of the same alphabet are not noticed.
+ * True when a good part of a text is in an alphabet that `language` is not
+ * written in, also when the rest of it was translated. The wrong language in the
+ * same alphabet is not noticed.
  */
 export function isInOtherScript(text, language) {
   if (!CODE_TO_NAME[language]) return false;
   const own = OWN_LETTERS[language] ?? LATIN_LETTERS;
   const letters = String(text ?? '').match(/\p{L}/gu) ?? [];
   const others = letters.filter((letter) => !own.test(letter)).length;
-  return others >= MIN_OTHER_LETTERS && others * 2 >= letters.length;
+  return others >= MIN_OTHER_LETTERS && others >= letters.length * MIN_OTHER_SHARE;
 }

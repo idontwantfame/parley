@@ -1,6 +1,7 @@
 import { NOTES_SCHEMA } from './gemini.js';
 import { normalizeNotes, summaryPrompt } from './notes.js';
-import { isInOtherScript, languageName, languageReminder, summaryLanguageInstruction } from './languages.js';
+import { isInOtherScript, languageReminder, summaryLanguageInstruction } from './languages.js';
+import { translateNotes } from './translate-notes.js';
 import { withRetry } from './errors.js';
 import { fetchWithTimeouts } from '../http.js';
 import { streamOllamaChat, FIRST_TOKEN_TIMEOUT_MS, IDLE_TIMEOUT_MS } from './ollama-stream.js';
@@ -35,8 +36,6 @@ const transcriptRoom = (instructions, answerTokens) => CONTEXT_TOKENS - RESERVED
 
 /** True when a summary prompt leaves no useful room for a transcript. */
 export const isPromptTooLongForOllama = (prompt) => transcriptRoom(`${prompt}\n${PART_RULES}`, PART_TOKENS) < MIN_TRANSCRIPT_TOKENS;
-
-const TRANSLATION_ATTEMPTS = 2;
 
 const PROMPT_TOO_LONG = 'The summary prompt is too long for Ollama: it leaves no room for the transcript. Shorten it in Settings.';
 const OVERVIEW_GROUP_SIZE = 8;
@@ -92,13 +91,6 @@ function combineNotes(parts, tldr) {
       JSON.stringify([noteKey(assignee || ''), noteKey(task)])),
   };
 }
-
-// The texts a reader sees. Names of people may be in any alphabet.
-const textsOf = (notes) => [notes.title, notes.tldr, ...notes.topics.flatMap(({ title, points }) => [title, ...points]),
-  ...notes.decisions, ...notes.openQuestions, ...notes.actionItems.map(({ task }) => task)];
-const isInWrongScript = (notes, language) => textsOf(notes).some((text) => isInOtherScript(text, language));
-const entryCounts = ({ topics, decisions, openQuestions, actionItems }) =>
-  [...topics.map(({ points }) => points.length), 'topics', decisions.length, openQuestions.length, actionItems.length].join();
 
 export class OllamaSummarizer {
   constructor(model, url = config.ollama.url, fetchImpl, {
@@ -157,26 +149,8 @@ export class OllamaSummarizer {
         !['topics', 'decisions', 'openQuestions', 'actionItems'].every((key) => Array.isArray(notes[key]))) {
       throw new Error('Ollama returned an incomplete meeting notes object.');
     }
-    return this.inLanguage(normalizeNotes(notes), numPredict, language);
-  }
-
-  // Notes that came out in another alphabet, translated. If that fails, they
-  // stay as they are: notes in the wrong language are better than none.
-  async inLanguage(notes, numPredict, language) {
-    if (!isInWrongScript(notes, language)) return notes;
-    const prompt = `Translate every text in this JSON object to ${languageName(language)}. Keep its structure, all of its entries and the names of people and places. Return only the JSON object.\n\n${JSON.stringify(notes)}${languageReminder(language)}`;
-    for (let attempt = 0; attempt < TRANSLATION_ATTEMPTS; attempt++) {
-      try {
-        const translated = normalizeNotes(await this.structuredResponse(prompt, NOTES_SCHEMA, numPredict));
-        if (entryCounts(translated) === entryCounts(notes) && !isInWrongScript(translated, language)) {
-          return { ...translated, actionItems: translated.actionItems.map((item, i) => ({ ...item, assignee: notes.actionItems[i].assignee })) };
-        }
-      } catch (err) {
-        console.warn(`[ollama] could not translate a part of the notes: ${err.message}`);
-      }
-    }
-    console.warn(`[ollama] a part of the notes is not in ${languageName(language)}. Regenerate the summary, or choose another model if this happens often.`);
-    return notes;
+    return translateNotes(normalizeNotes(notes), language, async (request) =>
+      (await this.chat(request, this.generation(secondAnswerTokens(numPredict), { temperature: 0.1 }))).message?.content ?? '');
   }
 
   async combineOverviews(parts, meta, onProgress) {

@@ -52,12 +52,7 @@ ${journal?.trim() || EMPTY_JOURNAL}
 
 <session_material>
 ${transcript}
-</session_material>${journalReminder(summaryLanguage)}`;
-}
-
-function journalReminder(language) {
-  const reminder = languageReminder(language);
-  return reminder && `${reminder} This includes entries already in the journal: translate those that are in another language. Only the ## headings stay as given.`;
+</session_material>${languageReminder(summaryLanguage)}`;
 }
 
 // Models sometimes wrap the document in a fence or add a sentence before it.
@@ -83,6 +78,14 @@ const SESSION_NOTES_CHARS = 5600; // structured-notes budget for longer sessions
 const headingsOf = (text) => [...String(text || '').matchAll(/^##[ \t]+(.+?)[ \t]*$/gm)].map((m) => m[1]);
 const headingKey = (heading) => heading.replace(/\s+/g, ' ').trim().toLowerCase();
 
+// Everything in the journal is given to the model again with the next session, so
+// text in a wrong language would spread from here. The bold names of people and
+// places may be in any alphabet.
+function hasNewTextInOtherScript(previous, next, language) {
+  const known = new Set((previous || '').split('\n'));
+  return next.split('\n').some((line) => !known.has(line) && isInOtherScript(line.replace(/\*\*.+?\*\*/g, ''), language));
+}
+
 // Guard against a model reply that would wipe out the journal: a refusal, an
 // error string, or a truncated rewrite. Throws with a readable reason.
 export function checkJournalUpdate(previous, next, language) {
@@ -100,10 +103,7 @@ export function checkJournalUpdate(previous, next, language) {
   if (missing.length) {
     throw new Error(`The model's journal is missing ${missing.map((h) => `"${h}"`).join(', ')} from the current one (the reply was probably cut off), so it was rejected to avoid losing notes.`);
   }
-  // Everything in the journal is given to the model again with the next session,
-  // so text in a wrong language would spread from here.
-  const known = new Set(prev.split('\n'));
-  if (next.split('\n').some((line) => !known.has(line) && isInOtherScript(line, language))) {
+  if (hasNewTextInOtherScript(prev, next, language)) {
     throw new Error('The model wrote a part of the journal in another language, so it was rejected. Run Update journal again.');
   }
 }
@@ -235,8 +235,11 @@ async function foldIntoJournal(db, { meeting, campaign, utterances }, { cfg, sum
     summaryLanguage: resolveSummaryLanguage(cfg),
     condenseTo: previous?.length > limit * CONDENSE_FROM ? Math.round(limit * CONDENSE_TO) : null,
   });
-  const next = cleanJournal(await summarizer.ask(prompt));
-  checkJournalUpdate(previous, next, resolveSummaryLanguage(cfg));
+  const language = resolveSummaryLanguage(cfg);
+  let next = cleanJournal(await summarizer.ask(prompt));
+  // A small model slips into another language now and then, rarely twice.
+  if (hasNewTextInOtherScript(previous, next, language)) next = cleanJournal(await summarizer.ask(prompt));
+  checkJournalUpdate(previous, next, language);
   if (db.getCampaign(campaign.id)?.journal !== campaign.journal || db.getMeeting(meeting.id)?.campaign_id !== campaign.id) {
     throw new Error('The journal or session changed during the update. Run Update journal again.');
   }
