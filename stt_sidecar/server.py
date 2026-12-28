@@ -1,27 +1,34 @@
-import ctypes, glob, logging, os, re, sysconfig, threading, time
+import ctypes, gc, glob, io, logging, os, re, sysconfig, threading, time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Annotated, BinaryIO, Optional
+from typing import Annotated, BinaryIO, Iterator, Optional
 
 import anyio.from_thread
 import numpy as np
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 
 import diarize as diarization
-from request_guard import GuardLimits, RequestGuard, too_large_detail
-from speaker_transcript import build_response
+from request_guard import BUSY, BUSY_RETRY_AFTER_SECONDS, GuardLimits, RequestGuard, too_large_detail
+from speaker_transcript import build_response, split_sentences
 
 log = logging.getLogger("stt_sidecar")
 
 
-def _env_int(name: str, default: int, minimum: int) -> int:
+def _env_text(name: str, default: str) -> str:
+    """A text setting; unset or empty (as Docker Compose passes an unset one) means `default`."""
+    return os.environ.get(name, "").strip() or default
+
+
+def _env_int(name: str, default: Optional[int], minimum: int) -> Optional[int]:
     """A whole-number setting; unset or unreadable means `default`, too small is raised to `minimum`."""
-    raw = (os.environ.get(name) or "").strip()
+    raw = _env_text(name, "")
     if not raw:
         return default
     try:
         value = int(raw)
     except ValueError:
-        log.warning("%s=%r is not a whole number; using %d", name, raw, default)
+        log.warning("%s=%r is not a whole number; using %s", name, raw,
+                    "the default" if default is None else default)
         return default
     if value < minimum:
         log.warning("%s=%d is below %d; using %d", name, value, minimum, minimum)
@@ -30,14 +37,13 @@ def _env_int(name: str, default: int, minimum: int) -> int:
 
 # Device selection (audit B2): STT_DEVICE=auto tries cuda/float16 first and falls
 # back to cpu/int8 on any init failure. Explicit values are used as-is.
-STT_DEVICE = os.environ.get("STT_DEVICE", "auto")
-STT_COMPUTE = os.environ.get("STT_COMPUTE", "auto")
+STT_DEVICE = _env_text("STT_DEVICE", "auto")
+STT_COMPUTE = _env_text("STT_COMPUTE", "auto")
 # Batched inference (faster-whisper 1.1+) transcribes a clip's VAD segments in
 # parallel instead of one 30s window at a time — 1.7-2.6x faster on both GPU and
 # CPU with near-identical accuracy (see docs/stt-research-2026-07-06.md). Batch
 # size defaults per device; STT_BATCH_SIZE overrides, STT_BATCH_SIZE=0 disables.
-_env_batch = os.environ.get("STT_BATCH_SIZE")
-STT_BATCH_SIZE = int(_env_batch) if (_env_batch not in (None, "")) else None
+STT_BATCH_SIZE = _env_int("STT_BATCH_SIZE", None, minimum=0)
 GPU_BATCH_SIZE, CPU_BATCH_SIZE = 8, 4
 # Transcriptions running at once. FastAPI's threadpool would otherwise run ~40
 # in parallel on one CPU/GPU: no faster overall, but each holds its audio and
@@ -46,8 +52,20 @@ STT_MAX_CONCURRENCY = _env_int("STT_MAX_CONCURRENCY", 2, minimum=1)
 # Requests allowed to wait (uploading or queued) beyond the running ones; more
 # get an immediate 503 "busy" instead of tying up a worker thread each.
 STT_MAX_QUEUE = _env_int("STT_MAX_QUEUE", 8, minimum=0)
+# Longest wait for one of those running places before the same "busy" reply.
+# Parley asks again after "busy", but gives up on a request that times out, and
+# its limit (10 minutes for a speaking turn) runs while the request waits here.
+STT_QUEUE_WAIT_SECONDS = _env_int("STT_QUEUE_WAIT_SECONDS", 60, minimum=1)
+# Longest pause within an upload: a stalled one holds a place in the queue.
+STT_UPLOAD_IDLE_SECONDS = _env_int("STT_UPLOAD_IDLE_SECONDS", 60, minimum=1)
 # Largest accepted upload: 2 GiB, the bot's own IMPORT_MAX_BYTES default.
 STT_MAX_UPLOAD_BYTES = _env_int("STT_MAX_UPLOAD_BYTES", 2 * 1024 ** 3, minimum=1)
+# Longest recording accepted at all. The upload limit counts compressed bytes,
+# but the memory a transcription needs grows with length: ~0.75 GB per hour for
+# the decoded audio and faster-whisper's copies of it while it looks for speech.
+# The default is longer than any meeting and only stops mistakes and abuse;
+# lower it on a small host (4 h needs ~3.5 GB, 12 h ~9 GB).
+STT_MAX_AUDIO_SECONDS = _env_int("STT_MAX_AUDIO_SECONDS", 12 * 3600, minimum=1)
 # Longest recording speaker detection takes: its decoded audio (~0.23 GB per
 # hour as float32) and the labelling models' working memory grow with length.
 STT_MAX_DIARIZE_SECONDS = _env_int("STT_MAX_DIARIZE_SECONDS", 6 * 3600, minimum=1)
@@ -57,6 +75,16 @@ STT_API_KEY = os.environ.get("STT_API_KEY", "").strip()
 # How often a running transcription asks whether its client is still there.
 DISCONNECT_POLL_SECONDS = 2.0
 CLIENT_CLOSED_REQUEST = 499  # nginx's convention; the client never reads it
+# STT_DEVICE=auto on the CPU because the GPU failed (e.g. another program held
+# its memory): how long until the GPU is tried again.
+GPU_RETRY_SECONDS = 600
+# A model that fails during transcription is loaded again, but not more often
+# than this: a failure that reloading doesn't cure must not reload every time.
+MODEL_RELOAD_SECONDS = 300
+# /health says "degraded" after this many failed transcriptions in a row.
+DEGRADED_AFTER_FAILURES = 3
+_OUT_OF_MEMORY = re.compile(r"out of memory|failed to allocate", re.IGNORECASE)
+_now = time.monotonic  # patched in tests
 
 
 def _preload_cuda_libs():
@@ -87,18 +115,23 @@ def _preload_cuda_libs():
 if STT_DEVICE in ("auto", "cuda"):
     _preload_cuda_libs()
 
-from faster_whisper import WhisperModel, BatchedInferencePipeline, available_models, decode_audio  # noqa: E402 (must follow lib preload above)
+import av  # noqa: E402 (these must follow the lib preload above)
+import ctranslate2  # noqa: E402
+from faster_whisper import WhisperModel, BatchedInferencePipeline, available_models  # noqa: E402
 
 
 def _guard_limits() -> GuardLimits:
     """Read per request, so the module settings above stay the single source."""
     return GuardLimits(api_key=STT_API_KEY, max_upload_bytes=STT_MAX_UPLOAD_BYTES,
-                       max_in_flight=STT_MAX_CONCURRENCY + STT_MAX_QUEUE)
+                       max_in_flight=STT_MAX_CONCURRENCY + STT_MAX_QUEUE,
+                       upload_idle_seconds=STT_UPLOAD_IDLE_SECONDS)
 
 
 app = FastAPI()
 app.add_middleware(RequestGuard, limits=_guard_limits)
-_state = {"model": None, "model_name": None, "device": None, "compute": None, "batched": None, "batched_for": None}
+_state = {"model": None, "model_name": None, "device": None, "compute": None, "batched": None, "batched_for": None,
+          "failures": 0, "last_error": None,  # transcriptions that failed in a row, and the latest reason
+          "reload_at": 0.0, "gpu_retry_at": 0.0}  # not before these times (_now())
 # One model load/swap at a time: concurrent cold requests used to each build a
 # WhisperModel (2x RAM or more) and race on _state.
 _model_lock = threading.Lock()
@@ -114,6 +147,8 @@ _LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}$")
 # Whisper's (and the diarizer's) input rate: uploads are decoded once to
 # 16 kHz mono and the same samples go to every stage.
 SAMPLE_RATE = 16000
+# Decoded and resampled this many input samples at a time.
+DECODE_BLOCK_SAMPLES = 500_000
 MIN_SPEAKERS, MAX_SPEAKERS = 1, 20
 DIARIZATION_UNAVAILABLE = "Speaker detection is not enabled on this sidecar: "
 NOT_AUDIO = "The uploaded file isn't audio this sidecar can read."
@@ -124,6 +159,14 @@ class WhisperOptions:
     model: str
     language: str
     vocabulary: str
+    sentences: bool  # cut batched chunks into sentences (WhisperX does that itself)
+
+
+@dataclass(frozen=True)
+class LengthLimit:
+    seconds: int
+    setting: str  # the variable that sets it, for the error message
+    purpose: str  # what it is limited for: " for speaker detection", or "" for everything
 
 
 class ClientDisconnected(Exception):
@@ -153,24 +196,57 @@ def _effective_batch_size() -> Optional[int]:
     return 0 if _batching_failed() else _resolve_batch_size()
 
 
-def _candidates():
-    """Ordered (device, compute_type) pairs to try when building a model."""
-    if _state["device"] is not None:
-        # A device already worked once; don't retry cuda on every model rebuild.
-        return [(_state["device"], _state["compute"])]
-    if STT_DEVICE != "auto":
-        compute = STT_COMPUTE if STT_COMPUTE != "auto" else "default"
-        return [(STT_DEVICE, compute)]
+def _gpu_retry_due() -> bool:
+    """STT_DEVICE=auto fell back to the CPU a while ago on a host that has a GPU."""
+    return (STT_DEVICE == "auto" and _state["device"] == "cpu" and _now() >= _state["gpu_retry_at"]
+            and ctranslate2.get_cuda_device_count() > 0)
+
+
+def _auto_devices():
+    """The (device, compute_type) pairs of STT_DEVICE=auto: the GPU, then the CPU."""
     return [
         ("cuda", STT_COMPUTE if STT_COMPUTE != "auto" else "float16"),
         ("cpu", STT_COMPUTE if STT_COMPUTE != "auto" else "int8"),
     ]
 
+
+def _candidates():
+    """Ordered (device, compute_type) pairs to try when building a model."""
+    if STT_DEVICE != "auto":
+        compute = STT_COMPUTE if STT_COMPUTE != "auto" else "default"
+        return [(STT_DEVICE, compute)]
+    gpu, cpu = _auto_devices()
+    if _state["device"] == "cpu" and not _gpu_retry_due():
+        return [cpu]  # don't retry cuda on every model rebuild
+    return [gpu, cpu]
+
+
 def get_model(name: str):
     with _model_lock:
-        if _state["model"] is not None and _state["model_name"] == name:
-            return _state["model"]  # warm: rebuilds only when the requested model name changes
-        return _load_model(name)
+        if _state["model"] is None or _state["model_name"] != name:
+            return _load_model(name)
+        if _gpu_retry_due():
+            _return_to_gpu(name)
+        return _state["model"]  # warm: rebuilt only for another name, the GPU, or after it failed
+
+
+def _build_model(name: str, device: str, compute: str):
+    model = WhisperModel(name, device=device, compute_type=compute)
+    # Model *construction* can succeed on cuda even when the runtime is
+    # broken (e.g. pip nvidia libs not on the loader path): ctranslate2
+    # only dlopen()s cublas/cudnn lazily on the first inference call.
+    # Do a throwaway inference here so a broken cuda runtime falls back
+    # to cpu instead of 500ing every real /transcribe request.
+    if device != "cpu":
+        warmup_segments, _ = model.transcribe(np.zeros(1600, dtype=np.float32))
+        list(warmup_segments)  # transcribe() is lazy; force real inference now
+    return model
+
+
+def _keep_warm(model, name: str, device: str, compute: str) -> None:
+    _state.update(model=model, model_name=name, device=device, compute=compute, batched=None, batched_for=None)
+    if device != "cpu":
+        log.info("STT model %s running on %s/%s", name, device, compute)
 
 
 def _load_model(name: str):
@@ -188,24 +264,59 @@ def _load_model(name: str):
     last_err = None
     for device, compute in candidates:
         try:
-            model = WhisperModel(name, device=device, compute_type=compute)
-            # Model *construction* can succeed on cuda even when the runtime is
-            # broken (e.g. pip nvidia libs not on the loader path): ctranslate2
-            # only dlopen()s cublas/cudnn lazily on the first inference call.
-            # Do a throwaway inference here so a broken cuda runtime falls back
-            # to cpu instead of 500ing every real /transcribe request.
-            if device != "cpu":
-                warmup_segments, _ = model.transcribe(np.zeros(1600, dtype=np.float32))
-                list(warmup_segments)  # transcribe() is lazy; force real inference now
+            model = _build_model(name, device, compute)
         except Exception as err:  # e.g. no CUDA runtime / missing cuDNN — fall back
             last_err = err
             log.warning("STT device %s/%s unavailable (%s); falling back", device, compute, err)
             continue
-        _state.update(model=model, model_name=name, device=device, compute=compute, batched=None, batched_for=None)
-        if device != "cpu":
-            log.info("STT model %s running on %s/%s", name, device, compute)
+        if last_err is not None:  # the GPU failed but the CPU didn't, so it wasn't the model itself
+            _state.update(gpu_retry_at=_now() + GPU_RETRY_SECONDS)
+        _keep_warm(model, name, device, compute)
         return model
     raise last_err
+
+
+def _return_to_gpu(name: str) -> None:
+    """Move the warm model from the CPU to the GPU, or leave it where it is
+    when the GPU still fails (caller holds _model_lock)."""
+    device, compute = _auto_devices()[0]
+    try:
+        model = _build_model(name, device, compute)
+    except Exception as err:
+        log.warning("STT device %s/%s still unavailable (%s); staying on the CPU", device, compute, err)
+        _state.update(gpu_retry_at=_now() + GPU_RETRY_SECONDS)
+        return
+    _keep_warm(model, name, device, compute)
+
+
+def _record_failure(model, err: Exception) -> None:
+    """Count a failed transcription for /health, and let go of `model` when it
+    looks broken, so the next request loads it again.
+
+    ctranslate2 raises a RuntimeError for a GPU fault, and a model that had one
+    can fail for good. Running out of memory doesn't break it: that only counts
+    once it happens every time. See MODEL_RELOAD_SECONDS for the limit.
+    """
+    with _model_lock:
+        failures = _state["failures"] + 1
+        _state.update(failures=failures, last_error=" ".join(str(err).split()) or type(err).__name__)
+        if not isinstance(err, RuntimeError) or model is None or _state["model"] is not model:
+            return
+        if _OUT_OF_MEMORY.search(str(err)) and failures < DEGRADED_AFTER_FAILURES:
+            return
+        if _now() < _state["reload_at"]:
+            return
+        log.warning("STT model %s failed (%s); loading it again for the next request", _state["model_name"], err)
+        _state.update(model=None, model_name=None, batched=None, batched_for=None,
+                      reload_at=_now() + MODEL_RELOAD_SECONDS)
+
+
+def _health_problem() -> Optional[str]:
+    """Why /health says "degraded", or None."""
+    failures = _state["failures"]
+    if failures < DEGRADED_AFTER_FAILURES:
+        return None
+    return f"The last {failures} transcriptions failed: {_state['last_error']}"
 
 
 def get_batched(model):
@@ -239,8 +350,10 @@ def get_batched(model):
 # behind queued transcriptions. Nothing in here blocks or loads a model.
 @app.get("/health")
 async def health() -> dict:
+    problem = _health_problem()
     return {
-        "status": "ok",
+        "status": "degraded" if problem else "ok",  # still a 200: it answers, and may recover
+        "reason": problem,
         "model": _state["model_name"],
         "device": _state["device"],
         "compute": _state["compute"],
@@ -305,15 +418,72 @@ class DisconnectWatch:
             self.check()
 
 
-def _decode_upload(upload: BinaryIO) -> np.ndarray:
-    """The upload as 16 kHz mono float32 samples, exactly as faster-whisper
-    would decode it, read straight from the multipart parser's spooled file
-    (no second copy on disk). The spooled file is closed right after, so a long
-    transcription doesn't keep the upload on disk."""
+def _length_limit(with_speakers: bool) -> LengthLimit:
+    """The stricter of the limits that apply to a request."""
+    everything = LengthLimit(STT_MAX_AUDIO_SECONDS, "STT_MAX_AUDIO_SECONDS", "")
+    speakers = LengthLimit(STT_MAX_DIARIZE_SECONDS, "STT_MAX_DIARIZE_SECONDS", " for speaker detection")
+    return min(everything, speakers, key=lambda limit: limit.seconds) if with_speakers else everything
+
+
+def _too_long(limit: LengthLimit, seconds: Optional[float] = None) -> HTTPException:
+    length = f"{seconds / 3600:.1f} h; " if seconds is not None else ""
+    return HTTPException(400, (
+        f"Recording is longer than this sidecar accepts{limit.purpose} "
+        f"({length}the limit is {limit.seconds / 3600:.1f} h, set by {limit.setting})."))
+
+
+def _readable_frames(container) -> Iterator[av.AudioFrame]:
+    """The first audio stream's frames, without those FFmpeg can't decode."""
+    frames = container.decode(audio=0)
+    while True:
+        try:
+            yield next(frames)
+        except StopIteration:
+            return
+        except av.error.InvalidDataError:
+            continue
+
+
+def _resampled_blocks(container) -> Iterator[av.AudioFrame]:
+    """The first audio stream as 16 kHz mono s16, a block at a time."""
+    resampler, block = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE), av.AudioFifo()
+    for frame in _readable_frames(container):
+        frame.pts = None  # gaps and jumps in the timestamps don't matter
+        block.write(frame)
+        if block.samples >= DECODE_BLOCK_SAMPLES:
+            yield from resampler.resample(block.read())
+    if block.samples:
+        yield from resampler.resample(block.read())
+    yield from resampler.resample(None)  # flush
+
+
+def decode_audio(upload: BinaryIO, limit: LengthLimit) -> np.ndarray:
+    """16 kHz mono float32 samples, exactly as faster-whisper's decode_audio
+    gives them. That one can't stop early and briefly holds 2.5 times the
+    result; here a recording over `limit` is refused from its header, or as
+    soon as decoding passes the limit when the header doesn't say."""
+    max_bytes = limit.seconds * SAMPLE_RATE * np.dtype(np.float32).itemsize
+    samples = io.BytesIO()
+    with av.open(upload, mode="r", metadata_errors="ignore") as container:
+        seconds = (container.duration or 0) / av.time_base
+        if seconds > limit.seconds:
+            raise _too_long(limit, seconds)
+        for block in _resampled_blocks(container):
+            samples.write(block.to_ndarray().astype(np.float32) / 32768.0)
+            if samples.tell() > max_bytes:
+                raise _too_long(limit)
+    gc.collect()  # the resampler isn't freed without it (SYSTRAN/faster-whisper#390)
+    return np.frombuffer(samples.getbuffer(), dtype=np.float32)
+
+
+def _decode_upload(upload: BinaryIO, limit: LengthLimit) -> np.ndarray:
+    """The upload's samples, read straight from the multipart parser's spooled
+    file (no second copy on disk). The spooled file is closed right after, so a
+    long transcription doesn't keep the upload on disk."""
     try:
         upload.seek(0)
-        return decode_audio(upload, sampling_rate=SAMPLE_RATE)
-    except MemoryError:
+        return decode_audio(upload, limit)
+    except (MemoryError, HTTPException):
         raise
     except Exception as err:  # FFmpeg can't read it, no audio stream (IndexError), empty file...
         log.info("Refused an upload that could not be decoded (%s: %s)", type(err).__name__, err)
@@ -330,8 +500,22 @@ def _segment_dict(seg) -> dict:
 
 def _whisper_segments(audio: np.ndarray, opts: WhisperOptions, watch: DisconnectWatch) -> tuple[list[dict], str]:
     """Transcribe 16 kHz mono `audio` into nested segments
-    [{start, end, text, words: [{word, start, end}]}] plus the (detected) language."""
-    m = get_model(opts.model)
+    [{start, end, text, words: [{word, start, end}]}] plus the (detected)
+    language, keeping track of whether the model works."""
+    model = None
+    try:
+        model = get_model(opts.model)
+        result = _run_whisper(model, audio, opts, watch)
+    except (HTTPException, ClientDisconnected):
+        raise  # says nothing about the model
+    except Exception as err:
+        _record_failure(model, err)
+        raise
+    _state.update(failures=0, last_error=None)
+    return result
+
+
+def _run_whisper(m, audio: np.ndarray, opts: WhisperOptions, watch: DisconnectWatch) -> tuple[list[dict], str]:
     lang = None if opts.language == "auto" else opts.language
     supported = getattr(m, "supported_languages", None)
     if lang and supported and lang not in supported:
@@ -341,6 +525,10 @@ def _whisper_segments(audio: np.ndarray, opts: WhisperOptions, watch: Disconnect
     # fall back to the plain model when batching is off/unavailable.
     batched = get_batched(m)
     if batched is not None:
+        # Returns each chunk of up to 30 s as one segment. Not cured with
+        # without_timestamps=False: Whisper then stops at the last sentence it
+        # considers finished, and unlike the plain model the batched pipeline
+        # doesn't go back for the rest of the chunk, so that speech is lost.
         segments, info = batched.transcribe(
             audio, language=lang, word_timestamps=True, batch_size=_resolve_batch_size(), **hints)
     else:
@@ -349,22 +537,42 @@ def _whisper_segments(audio: np.ndarray, opts: WhisperOptions, watch: Disconnect
     for seg in segments:  # lazy: the actual inference runs while iterating
         watch.poll()
         nested.append(_segment_dict(seg))
+    if batched is not None and opts.sentences:
+        nested = [sentence for seg in nested for sentence in split_sentences(seg)]
     return nested, getattr(info, "language", opts.language)
 
 
-def _refuse_long_recording(audio: np.ndarray) -> None:
-    seconds = audio.size / SAMPLE_RATE
-    if seconds > STT_MAX_DIARIZE_SECONDS:
-        raise HTTPException(400, (
-            "Recording is longer than this sidecar accepts for speaker detection "
-            f"({seconds / 3600:.1f} h; the limit is {STT_MAX_DIARIZE_SECONDS / 3600:.1f} h, "
-            "set by STT_MAX_DIARIZE_SECONDS)."))
+@contextmanager
+def _inference_slot() -> Iterator[None]:
+    """One of the STT_MAX_CONCURRENCY slots, or the full queue's "busy" reply
+    when none comes free within STT_QUEUE_WAIT_SECONDS."""
+    slots = _inference_slots
+    if not slots.acquire(timeout=STT_QUEUE_WAIT_SECONDS):
+        log.warning("Refused a transcription: no free slot within %g s", STT_QUEUE_WAIT_SECONDS)
+        raise HTTPException(503, BUSY, headers={"Retry-After": str(BUSY_RETRY_AFTER_SECONDS)})
+    try:
+        yield
+    finally:
+        slots.release()
+
+
+@contextmanager
+def _labelling_turn(watch: DisconnectWatch) -> Iterator[None]:
+    """The labelling slot, however long that takes: another recording can hold
+    it for hours, and Parley allows these requests hours, but few "busy"
+    replies. A client that leaves meanwhile gives up its place."""
+    while not _labelling_slot.acquire(timeout=DISCONNECT_POLL_SECONDS):
+        watch.check()
+    try:
+        yield
+    finally:
+        _labelling_slot.release()
 
 
 def _transcribe_plain(upload: BinaryIO, opts: WhisperOptions, watch: DisconnectWatch) -> dict:
-    with _inference_slots:
+    with _inference_slot():
         watch.check()
-        audio = _decode_upload(upload)
+        audio = _decode_upload(upload, _length_limit(with_speakers=False))
         return build_response(*_whisper_segments(audio, opts, watch))
 
 
@@ -375,10 +583,9 @@ def _transcribe_with_speakers(upload: BinaryIO, opts: WhisperOptions, watch: Dis
     # so a slow first load never holds one; it also refuses with a 400 early.
     diarization.get_labeller()
     # Decode only once this request may label: a waiting request holds no audio.
-    with _labelling_slot, _inference_slots:
+    with _labelling_turn(watch), _inference_slot():
         watch.check()
-        audio = _decode_upload(upload)
-        _refuse_long_recording(audio)
+        audio = _decode_upload(upload, _length_limit(with_speakers=True))
         watch.check()
         segments, detected = _whisper_segments(audio, opts, watch)
         watch.check()
@@ -399,7 +606,7 @@ def transcribe(request: Request, file: UploadFile = File(...), model: str = Form
     _validate(model, language)
     _validate_speakers(min_speakers, max_speakers)
     _validate_upload_size(file)
-    opts, watch = WhisperOptions(model, language, vocabulary), DisconnectWatch(request)
+    opts, watch = WhisperOptions(model, language, vocabulary, sentences=not diarize), DisconnectWatch(request)
     try:
         if not diarize:
             return _transcribe_plain(file.file, opts, watch)
@@ -412,10 +619,18 @@ def transcribe(request: Request, file: UploadFile = File(...), model: str = Form
         raise HTTPException(CLIENT_CLOSED_REQUEST, "Client closed the request.") from err
 
 
+def _configure_logging() -> None:
+    """Print the sidecar's own INFO messages; libraries stay at WARNING.
+    uvicorn only sets up its own loggers."""
+    logging.basicConfig(format="%(levelname)s: %(name)s: %(message)s")
+    log.setLevel(logging.INFO)
+
+
 if __name__ == "__main__":
     import uvicorn
+    _configure_logging()
     uvicorn.run(
         app,
-        host=os.environ.get("STT_HOST", "127.0.0.1"),
-        port=int(os.environ.get("STT_PORT", "8000")),
+        host=_env_text("STT_HOST", "127.0.0.1"),
+        port=_env_int("STT_PORT", 8000, minimum=0),
     )

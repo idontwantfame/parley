@@ -169,6 +169,17 @@ def test_load_uses_cuda_when_available_unless_stt_device_is_cpu(monkeypatch):
     assert [p["device"] for p in fake.pipelines] == ["cuda", "cpu"]
 
 
+def test_empty_settings_mean_unset_ones(monkeypatch):
+    # Docker Compose passes `${NAME:-}` as an empty string.
+    for name in ("DIARIZATION_MODEL", "STT_DEVICE", "PYANNOTE_METRICS_ENABLED", "HF_HUB_OFFLINE"):
+        monkeypatch.setenv(name, "")
+    _, fake = labeller(monkeypatch, cuda=True)
+    assert fake.pipelines == [{"model_name": None, "token": "hf_test_token", "device": "cuda"}]
+    assert whisperx_backend.os.environ["PYANNOTE_METRICS_ENABLED"] == "false"
+    monkeypatch.setenv("HF_TOKEN", "")
+    assert "HF_TOKEN" in whisperx_backend.WhisperXBackend().unavailable_reason()
+
+
 def test_diarization_model_can_be_overridden(monkeypatch):
     monkeypatch.setenv("DIARIZATION_MODEL", "acme/diarizer")
     _, fake = labeller(monkeypatch)

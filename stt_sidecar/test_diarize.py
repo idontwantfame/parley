@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import diarize
+from conftest import FakeClock
 
 
 SEGMENTS = [{"start": 0.0, "end": 1.0, "text": " hi", "words": [{"word": " hi", "start": 0.0, "end": 1.0}]}]
@@ -94,6 +95,39 @@ def test_load_failure_is_reported_and_retried_on_the_next_request(monkeypatch):
     use(monkeypatch, FakeBackend())
     diarize.get_labeller()
     assert diarize.status() == {"available": True, "reason": None}
+
+
+def test_a_failed_load_stops_blocking_new_requests_after_a_pause(monkeypatch):
+    # Parley sends nothing while /health says unavailable, so a failure that
+    # stayed there (a timeout at Hugging Face) kept speaker detection off for good.
+    clock = FakeClock()
+    monkeypatch.setattr(diarize, "_now", clock)
+    backend = use(monkeypatch, FakeBackend(load_error=OSError("read timed out")))
+    with pytest.raises(diarize.DiarizationUnavailable) as err:
+        diarize.get_labeller()
+    clock.advance(diarize.LOAD_RETRY_SECONDS - 1)
+    assert diarize.status() == {"available": False, "reason": str(err.value)}
+    clock.advance(1)
+    assert diarize.status() == {"available": True, "reason": None, "last_error": str(err.value)}
+    with pytest.raises(diarize.DiarizationUnavailable):
+        diarize.get_labeller()  # still failing: off again for another pause
+    assert diarize.status()["available"] is False
+    clock.advance(diarize.LOAD_RETRY_SECONDS)
+    backend.load_error = None
+    diarize.get_labeller()
+    assert backend.loads == 3
+    assert diarize.status() == {"available": True, "reason": None}
+
+
+def test_the_pause_never_hides_a_reason_that_still_holds(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(diarize, "_now", clock)
+    backend = use(monkeypatch, FakeBackend(load_error=OSError("read timed out")))
+    with pytest.raises(diarize.DiarizationUnavailable):
+        diarize.get_labeller()
+    clock.advance(diarize.LOAD_RETRY_SECONDS)
+    backend.reason = "HF_TOKEN is not set"
+    assert diarize.status()["available"] is False and diarize.status()["reason"] == "HF_TOKEN is not set"
 
 
 def test_multiline_load_errors_become_a_single_line_reason(monkeypatch):

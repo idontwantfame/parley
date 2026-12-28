@@ -2,7 +2,9 @@
 /transcribe response. No whisperx/torch needed."""
 import math
 
-from speaker_transcript import aligned_or_original, build_response, speakers_in_order
+import pytest
+
+from speaker_transcript import aligned_or_original, build_response, speakers_in_order, split_sentences
 
 ORIGINAL = {"start": 0.0, "end": 2.0, "text": " Hello there. Bye now.",
             "words": [{"word": " Hello", "start": 0.0, "end": 0.4}, {"word": " there.", "start": 0.4, "end": 0.9},
@@ -103,3 +105,50 @@ def test_speakers_are_listed_once_in_order_of_first_appearance():
              {"start": 1.0, "speaker": None}, {"start": 3.0, "speaker": "B"}]
     assert speakers_in_order(items) == ["B", "A"]
     assert speakers_in_order([]) == []
+
+
+# ── split_sentences ──────────────────────────────────────────────────────────
+
+def chunk(words, text=None):
+    return {"start": words[0][1] if words else 0.0, "end": words[-1][2] if words else 28.0,
+            "text": "".join(w for w, _, _ in words) if text is None else text,
+            "words": [{"word": w, "start": s, "end": e} for w, s, e in words]}
+
+
+def test_a_chunk_is_cut_after_each_sentence_and_keeps_its_words():
+    assert split_sentences(ORIGINAL) == [
+        {"start": 0.0, "end": 0.9, "text": " Hello there.", "words": ORIGINAL["words"][:2]},
+        {"start": 1.2, "end": 2.0, "text": " Bye now.", "words": ORIGINAL["words"][2:]}]
+
+
+@pytest.mark.parametrize("words,texts", [
+    ([(" so", 0.0, 0.4), (" yes", 1.5, 1.8)], [" so", " yes"]),  # a pause of more than a second
+    ([(" so", 0.0, 0.4), (" yes", 1.4, 1.8)], [" so yes"]),
+    ([(' "Go!"', 0.0, 0.4), (" he", 0.5, 0.6), (" said", 0.6, 0.9)], [' "Go!"', " he said"]),
+    ([(" at", 0.0, 0.2), (" 10.30", 0.2, 0.9), (" then", 0.9, 1.1)], [" at 10.30 then"]),
+    ([("你好。", 0.0, 0.5), ("再见。", 0.6, 1.0)], ["你好。", "再见。"])],
+    ids=["long-pause", "short-pause", "closing-quote", "number", "unspaced"])
+def test_where_a_chunk_is_cut(words, texts):
+    assert [s["text"] for s in split_sentences(chunk(words))] == texts
+
+
+def test_a_long_run_without_closing_punctuation_is_cut_at_its_widest_pauses():
+    # Whisper sometimes joins sentences with commas for a whole chunk.
+    run_on = chunk([(" first", 0.0, 5.0), (" thought,", 5.0, 8.0), (" second", 8.6, 12.0), (" thought,", 12.2, 15.0),
+                    (" third", 15.5, 19.0), (" one", 19.0, 24.0)])
+    parts = split_sentences(run_on)
+    assert [s["text"] for s in parts] == [" first thought,", " second thought,", " third one"]
+    assert [w for s in parts for w in s["words"]] == run_on["words"]
+
+
+def test_a_long_run_without_any_pause_stays_whole():
+    assert len(split_sentences(chunk([(" on", 0.0, 9.0), (" and", 9.0, 18.0), (" on", 18.0, 27.0)]))) == 1
+
+
+@pytest.mark.parametrize("segment", [
+    chunk([(" One", 0.0, 0.5), (" sentence.", 0.5, 1.0)]),
+    chunk([], text=" No word timings. At all."),
+    chunk([(" Some.", 0.0, 0.5), (" Words.", 0.6, 1.0)], text=" Some. Words. Missing.")],
+    ids=["one-sentence", "no-words", "words-do-not-cover-the-text"])
+def test_a_segment_that_cannot_be_cut_safely_comes_back_whole(segment):
+    assert split_sentences(segment) == [segment]

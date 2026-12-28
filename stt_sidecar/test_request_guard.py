@@ -136,6 +136,79 @@ def test_size_limits_only_apply_to_uploads():
     assert ex.status == 200
 
 
+# ── stalled uploads ──────────────────────────────────────────────────────────
+
+IDLE_SECONDS = 0.05
+IMPATIENT = GuardLimits(api_key="", max_upload_bytes=1000, max_in_flight=1, upload_idle_seconds=IDLE_SECONDS)
+
+
+class StallingExchange(Exchange):
+    """Delivers its chunks (never the last one), then nothing until `hang_up`."""
+    def __init__(self, chunks=(), complete=False):
+        super().__init__(chunks)
+        self.complete, self.hang_up = complete, asyncio.Event()
+
+    async def receive(self):
+        self.reads += 1
+        if self.chunks:
+            body = self.chunks.pop(0)
+            return {"type": "http.request", "body": body, "more_body": bool(self.chunks) or not self.complete}
+        await self.hang_up.wait()
+        return {"type": "http.disconnect"}
+
+
+async def guarded(guard, exchange):
+    """The guard with a time limit of the test's own, so a missing one fails instead of hanging."""
+    await asyncio.wait_for(guard(scope(), exchange.receive, exchange.send), timeout=2)
+
+
+@pytest.mark.parametrize("chunks", [[], [b"half a body"]])
+def test_an_upload_that_stalls_is_dropped_and_frees_its_place(chunks):
+    async def scenario():
+        guard = RequestGuard(ReadingApp(), lambda: IMPATIENT)
+        with pytest.raises(HTTPException) as err:
+            await guarded(guard, StallingExchange(chunks))
+        after = Exchange()
+        await guarded(guard, after)
+        return err.value, after
+    refusal, after = asyncio.run(scenario())
+    assert refusal.status_code == 503 and refusal.detail != "busy" and "STT_UPLOAD_IDLE_SECONDS" in refusal.detail
+    assert refusal.headers["Connection"] == "close"  # the rest of the body never came
+    assert after.status == 200
+
+
+def test_the_idle_limit_ends_with_the_body():
+    # Request.is_disconnected() keeps reading from the same channel while the
+    # transcription runs, which may take hours without a message.
+    async def scenario():
+        exchange, seen = StallingExchange([b"all of it"], complete=True), []
+        async def inner(scope, receive, send):
+            seen.append(await receive())
+            waiting = asyncio.ensure_future(receive())
+            done, _ = await asyncio.wait({waiting}, timeout=IDLE_SECONDS * 4)
+            seen.append(done)
+            exchange.hang_up.set()
+            seen.append(await waiting)
+        await guarded(RequestGuard(inner, lambda: IMPATIENT), exchange)
+        return seen
+    body, done_early, last = asyncio.run(scenario())
+    assert body["more_body"] is False and done_early == set()
+    assert last == {"type": "http.disconnect"}
+
+
+def test_a_client_that_hangs_up_during_the_upload_is_reported_as_gone():
+    async def scenario():
+        exchange, seen = StallingExchange([b"half"]), []
+        exchange.hang_up.set()
+        async def inner(scope, receive, send):
+            seen.extend([await receive(), await receive()])
+        guard = RequestGuard(inner, lambda: IMPATIENT)
+        await guarded(guard, exchange)
+        return seen, guard.in_flight
+    seen, in_flight = asyncio.run(scenario())
+    assert seen[1] == {"type": "http.disconnect"} and in_flight == 0
+
+
 # ── bounded admission ────────────────────────────────────────────────────────
 
 def test_requests_beyond_the_in_flight_limit_are_busy():

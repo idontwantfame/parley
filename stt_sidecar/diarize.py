@@ -1,9 +1,9 @@
 """Optional speaker detection: model lifecycle around the WhisperX backend.
 
 A cheap availability report for /health, a lazy load-once under a lock
-(mirroring the Whisper model cache in server.py), a remembered load failure
-that the next request retries, and one labelling run at a time, after which
-cached GPU memory is handed back. The model
+(mirroring the Whisper model cache in server.py), a load failure that is
+reported for a while and retried by the next request, and one labelling run at
+a time, after which cached GPU memory is handed back. The model
 work itself is BACKEND's (whisperx_backend.py), kept behind two methods so
 tests (and any future backend) can swap it.
 """
@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import time
 from typing import Optional, Protocol
 
 import numpy as np
@@ -35,7 +36,13 @@ class DiarizationUnavailable(Exception):
 
 BACKEND: Backend = WhisperXBackend()
 
-_state: dict = {"labeller": None, "error": None}
+# How long /health reports speaker detection as unavailable after a failed load.
+# Parley sends no such request meanwhile, so without an end to it a passing
+# failure (a timeout at Hugging Face) would last until a restart.
+LOAD_RETRY_SECONDS = 60
+_now = time.monotonic  # patched in tests
+
+_state: dict = {"labeller": None, "error": None, "failed_at": 0.0}
 _load_lock = threading.Lock()
 # The models' thread-safety isn't ours to promise, and a long recording's
 # alignment + embeddings are memory-hungry: label one file at a time.
@@ -47,9 +54,13 @@ def _one_line(text: str) -> str:
 
 
 def status() -> dict:
-    """{"available": bool, "reason": str | None} for /health, without loading."""
-    reason = BACKEND.unavailable_reason() or _state["error"]
-    return {"available": reason is None, "reason": reason}
+    """{"available": bool, "reason": str | None} for /health, without loading.
+    Once a failed load may be tried again, its error moves to "last_error"."""
+    error = _state["error"]
+    retry = error is not None and _now() - _state["failed_at"] >= LOAD_RETRY_SECONDS
+    reason = BACKEND.unavailable_reason() or (None if retry else error)
+    report = {"available": reason is None, "reason": reason}
+    return {**report, "last_error": error} if retry else report
 
 
 def check_available() -> None:
@@ -70,7 +81,7 @@ def get_labeller() -> Labeller:
         except Exception as err:
             reason = _one_line(f"could not load the speaker-detection model: {err}")
             log.warning("Speaker detection unavailable: %s", reason)
-            _state.update(error=reason)
+            _state.update(error=reason, failed_at=_now())
             raise DiarizationUnavailable(reason) from err
         _state.update(labeller=labeller, error=None)
         return labeller

@@ -81,7 +81,7 @@ def _offline() -> bool:
 
 def _device() -> str:
     torch = importlib.import_module("torch")
-    if os.environ.get("STT_DEVICE", "auto") != "cpu" and torch.cuda.is_available():
+    if os.environ.get("STT_DEVICE", "").strip() != "cpu" and torch.cuda.is_available():
         return "cuda"
     return "cpu"
 
@@ -120,7 +120,7 @@ class WhisperXBackend:
     def load(self) -> Labeller:
         """Load the diarization pipeline (downloads it on first use)."""
         token = _token()
-        os.environ.setdefault(TELEMETRY_ENV, "false")
+        os.environ[TELEMETRY_ENV] = os.environ.get(TELEMETRY_ENV, "").strip() or "false"
         device = _device()
         try:
             with warnings.catch_warnings():

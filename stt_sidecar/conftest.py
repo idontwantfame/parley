@@ -31,6 +31,19 @@ class FakeModel:
 
 def reset_state():
     _state.update(model=None, model_name=None, device=None, compute=None, batched=None, batched_for=None)
+    _state.update(failures=0, last_error=None, reload_at=0.0, gpu_retry_at=0.0)
+
+
+class FakeClock:
+    """Stands in for time.monotonic where a pause has to pass."""
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
 
 
 class FakeDiarizationBackend:

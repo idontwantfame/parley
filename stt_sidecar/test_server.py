@@ -164,6 +164,37 @@ def test_vocabulary_reaches_sequential_and_batched_transcription(monkeypatch):
         assert "hotwords" not in calls[0]
 
 
+class ChunkModel(FakeModel):
+    """Like the batched pipeline: a whole chunk of speech in one segment."""
+    WORDS = [(" Any", 0.0, 0.3), (" questions?", 0.3, 0.9), (" No.", 1.2, 1.5), (" Then", 2.0, 2.2),
+             (" let", 2.2, 2.4), (" us", 4.0, 4.2), (" move", 4.2, 4.6), (" on", 4.6, 28.0)]
+
+    def __init__(self):
+        self.calls = []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(kwargs)
+        words = [type("W", (), {"word": w, "start": s, "end": e})() for w, s, e in self.WORDS]
+        text = "".join(w for w, _, _ in self.WORDS)
+        return [type("S", (), {"text": text, "start": 0.0, "end": 28.0, "words": words})()], type("I", (), {"language": "en"})()
+
+
+def test_a_batched_chunk_becomes_one_line_per_sentence(monkeypatch):
+    import server
+    model = ChunkModel()
+    monkeypatch.setattr(server, "get_model", lambda name: model)
+    monkeypatch.setattr(server, "get_batched", lambda m: m)
+    r = TestClient(app).post("/transcribe", files={"file": ("a.wav", make_silent_wav(), "audio/wav")})
+    body = r.json()
+    assert body["segments"] == [
+        {"start": 0.0, "end": 0.9, "text": "Any questions?"}, {"start": 1.2, "end": 1.5, "text": "No."},
+        {"start": 2.0, "end": 2.4, "text": "Then let"}, {"start": 4.0, "end": 28.0, "text": "us move on"}]
+    assert body["text"] == "Any questions? No. Then let us move on"
+    assert [(w["word"], w["start"], w["end"]) for w in body["words"]] == ChunkModel.WORDS
+    # The library's own cure loses the speech after the last finished sentence of a chunk.
+    assert model.calls[0].get("without_timestamps", True) is True
+
+
 # ── concurrency, cleanup and input validation ────────────────────────────────
 import threading, time, tempfile, os
 
@@ -339,6 +370,18 @@ def test_diarize_labels_words_and_segments_and_lists_speakers(speaker_env):
     assert segments[0] == {"start": 0.0, "end": 1.0, "text": " hi there",
                            "words": [{"word": " hi", "start": 0.0, "end": 0.4},
                                      {"word": " there", "start": 0.5, "end": 1.0}]}
+
+
+def test_speaker_detection_gets_batched_chunks_whole(speaker_env, monkeypatch):
+    # WhisperX aligns a chunk with the audio around each word, and splits it itself.
+    import server
+    _, with_backend = speaker_env
+    backend = with_backend(FakeDiarizationBackend())
+    model = ChunkModel()
+    monkeypatch.setattr(server, "get_model", lambda name: model)
+    monkeypatch.setattr(server, "get_batched", lambda m: m)
+    assert post_wav({"diarize": "true"}).status_code == 200
+    assert [(seg["start"], seg["end"]) for seg in backend.calls[0][0]] == [(0.0, 28.0)]
 
 
 def test_words_and_segments_without_a_speaker_get_null(speaker_env):
