@@ -3,6 +3,7 @@ import { normalizeNotes, summaryPrompt } from './notes.js';
 import { isInOtherScript, languageReminder, summaryLanguageInstruction } from './languages.js';
 import { translateNotes } from './translate-notes.js';
 import { mergeSameTasks } from './merge-tasks.js';
+import { titleFromOverview } from './long-title.js';
 import { withRetry } from './errors.js';
 import { fetchWithTimeouts } from '../http.js';
 import { streamOllamaChat, FIRST_TOKEN_TIMEOUT_MS, IDLE_TIMEOUT_MS } from './ollama-stream.js';
@@ -26,6 +27,7 @@ const PART_TOKENS = 1000;
 const EXTRA_ANSWER_TOKENS = 700;
 const MAX_ANSWER_TOKENS = 3000;
 const FREE_TEXT_TOKENS = 1800;
+const TITLE_TOKENS = 60;
 const TOKENS_PER_CHAR = 0.42; // of an answer; Polish needs about 0.36
 const WINDOW_STEP = 4096;
 const RESERVED_TOKENS = 200; // chat template and the wording around the parts
@@ -77,7 +79,7 @@ function conciseOverview(text, maxSentences) {
     : unique).join(' ');
 }
 
-function combineNotes(parts, tldr) {
+function combineNotes(parts, { title, tldr }) {
   const topics = new Map();
   for (const { title, points } of parts.flatMap((part) => part.topics)) {
     const key = noteKey(title);
@@ -85,8 +87,7 @@ function combineNotes(parts, tldr) {
     topics.get(key).points.push(...points);
   }
   return {
-    // Each part names its own stretch of the meeting; the opening one is kept.
-    title: parts.find((part) => part.title)?.title ?? '',
+    title,
     tldr,
     topics: [...topics.values()].map(({ title, points }) => ({ title, points: uniqueBy(points, noteKey) })),
     decisions: uniqueBy(parts.flatMap((part) => part.decisions), noteKey),
@@ -236,7 +237,18 @@ export class OllamaSummarizer {
       ));
       onProgress?.({ durationMs: Math.round(performance.now() - started) });
     }
-    return combineNotes(parts, await this.combineOverviews(parts, meta, onProgress));
+    const tldr = await this.combineOverviews(parts, meta, onProgress);
+    return combineNotes(parts, { title: await this.titleFor(parts, tldr, meta.summaryLanguage), tldr });
+  }
+
+  // A custom summary prompt may leave titles out; then the notes get none.
+  async titleFor(parts, tldr, language) {
+    const fallback = parts.find((part) => part.title)?.title ?? '';
+    if (!fallback || !tldr) return fallback;
+    return titleFromOverview(tldr, {
+      language, fallback,
+      ask: async (prompt) => (await this.chat(prompt, this.generation(TITLE_TOKENS, { temperature: 0.1 }))).message?.content ?? '',
+    });
   }
 
   // `answerChars`: how long the answer may become, for more than a short one.

@@ -46,6 +46,7 @@ test('OllamaSummarizer sends every transcript chunk and merges structured notes 
   s.fetchImpl = async (_url, request) => {
     const body = JSON.parse(request.body);
     requests.push(body);
+    if (body.messages[0].content.includes('Write a title')) return ollamaReply({ message: { content: 'Verhandlung im Tempel' } })();
     if (!body.format) {
       return ollamaReply({
         done_reason: 'length',
@@ -66,7 +67,7 @@ test('OllamaSummarizer sends every transcript chunk and merges structured notes 
   assert.deepEqual(await s.summarize(input, {
     summaryLanguage: 'de', summaryPrompt: 'Extract the important facts.',
   }, { onProgress: (event) => progress.push(event) }), {
-    title: 'Planungsrunde', // a long meeting keeps its first part's title
+    title: 'Verhandlung im Tempel', // a long meeting is named after its overview, not its first part
     tldr: [...sentences.slice(0, 7), sentences.at(-1)].join(' '),
     topics: [{ title: 'Planung', points: ['Auftakt', 'Abschluss'] }],
     decisions: ['Termin bestätigt'], openQuestions: [],
@@ -78,15 +79,16 @@ test('OllamaSummarizer sends every transcript chunk and merges structured notes 
   assert.ok(chunks[4].messages[0].content.includes('LAST'));
   assert.ok(chunks.every((request) => request.messages[0].content.includes('Extract the important facts.')));
   assert.ok(chunks.every((request) => !request.messages[0].content.includes('Explain where the group left off.')));
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 7);
+  const overview = requests.at(-2);
   assert.deepEqual(progress[0], { stage: 'chunks', total: 5, overviewTotal: 1 });
   assert.deepEqual(progress[6], { stage: 'overview', total: 1 });
   assert.equal(progress.length, 8);
   assert.ok([...progress.slice(1, 6), progress[7]].every(({ durationMs }) => Number.isInteger(durationMs) && durationMs >= 0));
-  assert.equal(requests.at(-1).format, undefined);
-  assert.match(requests.at(-1).messages[0].content, /^Explain where the group left off\./);
-  assert.match(requests.at(-1).messages[0].content, /final overview.+at most 8 sentences/);
-  assert.ok(requests.at(-1).options.num_predict > 360);
+  assert.equal(overview.format, undefined);
+  assert.match(overview.messages[0].content, /^Explain where the group left off\./);
+  assert.match(overview.messages[0].content, /final overview.+at most 8 sentences/);
+  assert.ok(overview.options.num_predict > 360);
   for (const request of requests) {
     assert.ok(request.messages[0].content.includes('Write the entire summary in German.'));
     assert.equal(request.options.num_ctx, 8192);
