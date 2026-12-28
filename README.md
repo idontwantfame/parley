@@ -376,6 +376,8 @@ In **Settings → Summarizer**, the **Summary prompt** instructs the model to ex
 
 Small local models sometimes slip into another language in a long session. With Ollama, Parley repeats the **Summary language** at the end of every request and has parts of the notes translated that come back in another alphabet (Russian instead of Polish, for example). A wrong language in the same alphabet is not noticed. A campaign journal tends to stay in the language it was started in: after a change of the language, rebuild it on the Campaigns page. Avoid examples in other languages in your own prompt.
 
+On breathing and noise, Whisper likes to write phrases from the end of videos ("Thanks for watching!", subtitle credits). Lines with nothing else stay in the transcript, but are left out of what the summarizer gets.
+
 With Ollama, **Let the model think first** (admins only, off by default) lets a model that can reason before answering — such as Qwen 3.5 or gpt-oss — do so. The reasoning is never shown, and in testing it made the same summary several times slower (16 s off, 68 s on), so leave it off unless your model writes noticeably better notes with it. When it is on, Parley gives the model room for about 4,000 tokens of reasoning on top of the notes.
 
 To rename the bot in a server, set **Settings → Behavior → Bot name** (admins only). It becomes the bot's nickname there right away, and shows as `[REC] <name>` while recording; names can be up to 26 characters, and the bot needs Discord's **Change Nickname** permission. Leave it empty to keep the Discord account name.

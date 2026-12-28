@@ -1,4 +1,5 @@
 import { personOf, speakerIdentities } from '../store/people.js';
+import { isInventedLine } from './invented-lines.js';
 
 export function formatMs(ms) {
   const total = Math.floor(ms / 1000);
@@ -30,11 +31,18 @@ function mergeTurns(sorted, identify) {
 // the same numbers here as in the attendee list, also if one of them never spoke.
 const identitiesIn = (utterances, attendees) => speakerIdentities([...utterances, ...attendees.map(personOf)]);
 
+// Lines that speech recognition made up from noise only mislead the model. They stay
+// in the stored transcript, and here too when a meeting has nothing else.
+function withoutInvented(lines) {
+  const spoken = lines.filter(({ text }) => !isInventedLine(text));
+  return spoken.length ? spoken : lines;
+}
+
 export function buildTranscript(utterances, attendees = []) {
   if (!utterances.length) return '';
   const sorted = [...utterances].sort((a, b) => a.startMs - b.startMs);
   const origin = sorted[0].startMs;
-  return mergeTurns(sorted, identitiesIn(sorted, attendees))
+  return mergeTurns(withoutInvented(sorted), identitiesIn(sorted, attendees))
     .map((u) => `[${formatMs(u.startMs - origin)}] ${u.displayName}: ${u.text}`)
     .join('\n');
 }
