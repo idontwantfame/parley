@@ -13,7 +13,6 @@ import { join } from 'node:path';
 import { config } from '../config/env.js';
 import { createSidecarSTT } from '../adapters/stt/sidecar.js';
 import { resolveSttModel } from '../adapters/stt/index.js';
-import { getSummarizer } from '../adapters/summarizer/index.js';
 import { getGuildConfig } from '../store/config.js';
 import { getVocabulary } from '../store/vocabulary.js';
 import { MIX_ORIGIN_NAME } from '../voice/mix.js';
@@ -169,7 +168,7 @@ async function importPipeline(db, meetingId, job, deps, progress) {
   });
   progress.completed = 1;
   return finishMeeting(db, meetingId, {
-    cfg, summarizer: deps.summarizer ?? getSummarizer(cfg), deliver: job.deliver ?? null, progress,
+    cfg, summarizer: deps.summarizer, deliver: job.deliver ?? null, progress,
     timings: { transcribeMs: deps.now() - started, tracks: 1 },
     retainAudio: async () => true, // the converted upload is the recording
   });

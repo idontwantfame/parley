@@ -2,7 +2,7 @@ export class MeetingManager {
   constructor({ db, audioRoot, startCapture, finalize, now = () => new Date().toISOString() }) {
     this.db = db;
     this.audioRoot = audioRoot;
-    this.startCapture = startCapture;     // (ctx) -> { registry }
+    this.startCapture = startCapture;     // (ctx) -> { registry, stopAll }
     this.finalize = finalize;             // async (meetingId, tracks, ctx) -> void
     this.now = now;
     this.active = new Map();              // key "guild:channel" -> session
@@ -93,7 +93,7 @@ export class MeetingManager {
   markStopFailed(meetingId) {
     try {
       const m = this.db.getMeeting(meetingId);
-      if (m && (m.status === 'recording' || m.status === 'processing')) this.db.setMeetingStatus(meetingId, 'transcription_failed');
+      if (m && (m.status === 'recording' || m.status === 'processing')) this.db.setMeetingStatus(meetingId, 'transcription_failed', this.now());
     } catch (err) {
       console.error(`[pipeline] meeting ${meetingId}: could not mark the failed stop: ${err?.message || err}`);
     }
@@ -103,6 +103,8 @@ export class MeetingManager {
   // the pipeline promise (settles `settle` when it is over).
   beginFinalize(session, settle) {
     const tracks = session.registry.list();
+    const lostTurns = session.registry.failures().length;
+    if (lostTurns > 0) this.db.setLostTurns(session.meetingId, lostTurns);
     const stoppedAt = this.now();
     this.db.setMeetingStatus(session.meetingId, 'processing', stoppedAt);
     this.processing.set(session.meetingId, {

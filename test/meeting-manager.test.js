@@ -9,7 +9,7 @@ function makeManager() {
   const mgr = new MeetingManager({
     db,
     audioRoot: '/tmp/audio',
-    startCapture: (ctx) => { started.push(ctx.meetingId); return { registry: { list: () => [] } }; },
+    startCapture: (ctx) => { started.push(ctx.meetingId); return { registry: { list: () => [], failures: () => [] } }; },
     finalize: async () => {},
     now: () => '2026-06-04T10:00:00Z',
   });
@@ -103,7 +103,7 @@ test('stop() twice finalizes once and is a no-op the second time', async () => {
   const mgr = new MeetingManager({
     db,
     audioRoot: '/tmp/audio',
-    startCapture: () => ({ registry: { list: () => [] } }),
+    startCapture: () => ({ registry: { list: () => [], failures: () => [] } }),
     finalize: async () => { finalizeCalls += 1; },
     now: () => '2026-06-04T10:00:00Z',
   });
@@ -124,7 +124,7 @@ test('stop flushes via stopAll before harvesting tracks and finalizing', async (
     db,
     audioRoot: '/tmp/audio',
     startCapture: () => ({
-      registry: { list: () => { order.push('list'); return []; } },
+      registry: { list: () => { order.push('list'); return []; }, failures: () => [] },
       stopAll: async () => { order.push('stopAll'); },
     }),
     finalize: async () => { order.push('finalize'); },
@@ -145,7 +145,7 @@ function makeDeferredManager({ fail = false } = {}) {
   const mgr = new MeetingManager({
     db,
     audioRoot: '/tmp/audio',
-    startCapture: () => ({ registry: { list: () => [] } }),
+    startCapture: () => ({ registry: { list: () => [], failures: () => [] } }),
     finalize: async () => { await gate; if (fail) throw new Error('pipeline boom'); },
     now: () => '2026-06-04T10:30:00Z',
   });
@@ -190,7 +190,7 @@ test('ended_at is stamped at recording stop and NOT overwritten at done', async 
   const mgr = new MeetingManager({
     db,
     audioRoot: '/tmp/audio',
-    startCapture: () => ({ registry: { list: () => [] } }),
+    startCapture: () => ({ registry: { list: () => [], failures: () => [] } }),
     // Mimics the orchestrator: it passes its own (later) timestamp at 'done'.
     finalize: async (meetingId) => { db.setMeetingStatus(meetingId, 'done', '2026-06-04T10:45:00Z'); },
     now: () => '2026-06-04T10:30:00Z',
@@ -235,7 +235,7 @@ test('waitForFinalize also covers a stop that is still flushing capture', async 
   let finalized = false;
   const mgr = new MeetingManager({
     db, audioRoot: '/tmp/audio',
-    startCapture: () => ({ registry: { list: () => [] }, stopAll: () => flushGate }),
+    startCapture: () => ({ registry: { list: () => [], failures: () => [] }, stopAll: () => flushGate }),
     finalize: async () => { finalized = true; },
     now: () => '2026-06-04T10:00:00Z',
   });
@@ -256,7 +256,7 @@ test('a failing flush does not leave a phantom in-flight entry', async () => {
   const db = openDb(':memory:');
   const mgr = new MeetingManager({
     db, audioRoot: '/tmp/audio',
-    startCapture: () => ({ registry: { list: () => [] }, stopAll: async () => { throw new Error('flush boom'); } }),
+    startCapture: () => ({ registry: { list: () => [], failures: () => [] }, stopAll: async () => { throw new Error('flush boom'); } }),
     finalize: async () => {},
     now: () => '2026-06-04T10:00:00Z',
   });
@@ -275,7 +275,7 @@ test('a failure after the flush (e.g. saving the processing status) still settle
   let finalized = 0;
   const mgr = new MeetingManager({
     db: flaky, audioRoot: '/tmp/audio',
-    startCapture: () => ({ registry: { list: () => [] }, stopAll: async () => {} }),
+    startCapture: () => ({ registry: { list: () => [], failures: () => [] }, stopAll: async () => {} }),
     finalize: async () => { finalized++; },
     now: () => '2026-06-04T10:00:00Z',
   });
@@ -291,7 +291,7 @@ test('a failing flush marks the meeting failed instead of leaving it recording',
   const db = openDb(':memory:');
   const mgr = new MeetingManager({
     db, audioRoot: '/tmp/audio',
-    startCapture: () => ({ registry: { list: () => [] }, stopAll: async () => { throw new Error('flush boom'); } }),
+    startCapture: () => ({ registry: { list: () => [], failures: () => [] }, stopAll: async () => { throw new Error('flush boom'); } }),
     finalize: async () => {},
     now: () => '2026-06-04T10:00:00Z',
   });

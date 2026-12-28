@@ -14,10 +14,11 @@ import { readdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { getGuildConfig } from '../store/config.js';
 import { getSummarizer } from '../adapters/summarizer/index.js';
+import { distinctNames } from '../store/people.js';
 import { buildTranscript, computeTalkTime } from './summarize.js';
 import { resolveSummaryLanguage } from '../adapters/summarizer/languages.js';
 import { describeSummarizerError } from '../adapters/summarizer/errors.js';
-import { parsePcmName } from '../voice/audio.js';
+import { isRecordedTurn, parsePcmName } from '../voice/audio.js';
 import { processMeeting } from './orchestrator.js';
 import { autoExportMeeting } from '../delivery/meeting-export.js';
 import { campaignContextFor, foldMeetingIntoJournal } from '../campaign/journal.js';
@@ -53,15 +54,16 @@ export function retryEligible(meeting, plan) {
 // Summarize a meeting's stored utterances with the guild's current summarizer
 // config (provider, model, language, prompt). Throws on summarizer failure;
 // writes nothing.
-async function summarizeStored(db, meeting, cfg, onProgress) {
+export async function summarizeStored(db, meeting, cfg, onProgress) {
   const utterances = db.listUtterances(meeting.id).map((u) => ({
     userId: u.user_id, displayName: u.display_name, startMs: u.start_ms, endMs: u.end_ms, text: u.text,
   }));
-  const transcript = buildTranscript(utterances);
-  const talktime = computeTalkTime(utterances);
+  const attendees = db.listAttendees(meeting.id);
+  const transcript = buildTranscript(utterances, attendees);
+  const talktime = computeTalkTime(utterances, attendees);
   const meta = {
     channelName: meeting.channel_name, date: meeting.started_at,
-    attendees: db.listAttendees(meeting.id).map((a) => a.display_name),
+    attendees: distinctNames(attendees),
     summaryLanguage: resolveSummaryLanguage(cfg),
     summaryPrompt: cfg.summaryPrompt,
     campaignContext: campaignContextFor(db, meeting),
@@ -136,14 +138,16 @@ export function retryPlan(db, meetingId, { dataDir, exists = readdirSync } = {})
   const meeting = db.getMeeting(meetingId);
   if (!meeting) return { ok: false, action: 'none', reason: 'Meeting not found.' };
   const hasUtterances = db.hasUtterances(meetingId);
-  let pcmCount = 0;
-  try { pcmCount = exists(join(dataDir, 'audio', String(meetingId))).filter((f) => f.endsWith('.pcm')).length; }
-  catch { pcmCount = 0; }
-  if (pcmCount > 0 && meeting.transcription_complete !== 1) {
+  const audioDir = join(dataDir, 'audio', String(meetingId));
+  let hasPcm = false;
+  try { hasPcm = exists(audioDir).some((f) => isRecordedTurn(audioDir, f)); }
+  catch { hasPcm = false; }
+  // After a merge the audio covers only one part of the stored transcript.
+  if (hasPcm && meeting.transcription_complete !== 1 && !meeting.merged_at) {
     return { ok: true, action: 'retranscribe', meeting };
   }
   if (hasUtterances) return { ok: true, action: 'resummarize', meeting };
-  if (pcmCount > 0) return { ok: true, action: 'retranscribe', meeting };
+  if (hasPcm) return { ok: true, action: 'retranscribe', meeting };
   if (isImport(meeting)) return { ok: false, action: 'none', meeting, reason: REIMPORT_REASON };
   return { ok: false, action: 'none', meeting,
     reason: 'No transcript and no saved audio remain for this meeting, so it cannot be retried.' };
@@ -152,8 +156,9 @@ export function retryPlan(db, meetingId, { dataDir, exists = readdirSync } = {})
 /**
  * Execute the retry. `deps.deliver` (optional) posts to Discord when a live
  * client is available; omit it for the dashboard (notes just show in the UI).
+ * `transcribe` replaces the configured speech-to-text (tests).
  */
-export async function retryMeeting(db, meetingId, { dataDir, deliver = null } = {}) {
+export async function retryMeeting(db, meetingId, { dataDir, deliver = null, transcribe } = {}) {
   const plan = retryPlan(db, meetingId, { dataDir });
   if (!plan.ok) return { ok: false, action: plan.action, status: db.getMeeting(meetingId)?.status, reason: plan.reason };
 
@@ -176,7 +181,7 @@ export async function retryMeeting(db, meetingId, { dataDir, deliver = null } = 
     db.replaceSummary(meetingId, meeting.guild_id, notes, talktime, modelUsed, meeting.started_at);
     const audioDir = join(dataDir, 'audio', String(meetingId));
     const hasAudio = await settleRetriedAudio(db, meeting, cfg, audioDir, progress);
-    db.setMeetingStatus(meetingId, 'done', new Date().toISOString());
+    db.setMeetingDone(meetingId);
     if (!hasAudio) await rm(audioDir, { recursive: true, force: true }).catch(() => {});
     const exportResult = await autoExportMeeting(db, meetingId);
     // An import is posted only when asked at upload (or via Post to Discord).
@@ -194,7 +199,7 @@ export async function retryMeeting(db, meetingId, { dataDir, deliver = null } = 
   const audioDir = join(dataDir, 'audio', String(meetingId));
   const nameById = new Map(db.listAttendees(meetingId).map((a) => [a.user_id, a.display_name]));
   const tracks = readdirSync(audioDir)
-    .filter((f) => f.endsWith('.pcm'))
+    .filter((f) => isRecordedTurn(audioDir, f))
     .map((f) => {
       const { userId, startMs } = parsePcmName(f);
       return { userId, displayName: nameById.get(userId) || userId, startMs, pcmPath: join(audioDir, f) };
@@ -202,7 +207,7 @@ export async function retryMeeting(db, meetingId, { dataDir, deliver = null } = 
     .sort((a, b) => a.startMs - b.startMs);
   try {
     const { notes, empty, exported, exports, exportError, audioRetained, reviewPending } =
-      await processMeeting(db, meetingId, { tracks, cfg, deliver });
+      await processMeeting(db, meetingId, { tracks, cfg, deliver, transcribe });
     // Success (or a confirmed-empty meeting): the PCM has served its purpose, so
     // drop the audio dir — like the bot's finalize, only once the transcript is
     // complete; a still-partial one keeps it for another retry.

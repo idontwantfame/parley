@@ -34,6 +34,8 @@ export class BotController {
   async start() {
     // Never overlap two logged-in clients: let a running stop() finish first.
     if (this.stopping) await this.stopping;
+    // After an error the old client may still be logged in and recording.
+    if (this.bot && !this.isRunning()) await this.stop();
     if (this.isRunning()) return { ok: true, state: this.state };
     if (!this.hasCreds()) {
       this.state = 'stopped';
@@ -58,14 +60,21 @@ export class BotController {
     // Events from a client we've since replaced (e.g. its login rejecting after
     // a restart) must not touch the current state.
     const onReady = () => { if (this.client === client) { this.state = 'ready'; this.error = null; } };
-    // A connection/login error (including a rejected login re-emitted by
-    // bot.js) marks the controller errored so the UI stops showing 'ready'.
-    const onError = (e) => { if (this.client === client) { this.state = 'error'; this.error = e.message; } };
+    const fail = (message) => { if (this.client === client) { this.state = 'error'; this.error = message; } };
+    // A login error (including a rejected login re-emitted by bot.js) marks the
+    // controller errored so the UI stops showing 'ready'. While the client is
+    // connected, an 'error' is about one event or request; bot.js logs it.
+    const onError = (e) => { if (!client.isReady?.()) fail(e.message); };
+    // discord.js reconnects by itself, except when Discord refuses the session
+    // for good (e.g. the token was reset while the bot was running).
+    const onDisconnect = ({ code }) => fail(`Discord closed the connection for good (code ${code}). Check the bot token.`);
     client.once('clientReady', onReady);
     client.on('error', onError);
+    client.on('shardDisconnect', onDisconnect);
     this.detach = () => {
       client.off('clientReady', onReady);
       client.off('error', onError);
+      client.off('shardDisconnect', onDisconnect);
     };
   }
 

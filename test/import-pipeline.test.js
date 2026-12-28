@@ -229,19 +229,27 @@ test('the default sidecar client uses the import timeout and does not retry it',
 
 test('imports run one at a time: a second import waits as "queued" until the first is transcribed', async () => {
   const { dir, db, meetingId: first, uploadPath, cleanup } = setup();
+  const { promise: firstGate, resolve: releaseFirst } = Promise.withResolvers();
+  const { promise: firstStarted, resolve: startFirst } = Promise.withResolvers();
+  let running = [];
   try {
     const second = db.createImportedMeeting({ guildId: 'g1', title: 'Second', startedAt: STARTED });
     const secondUpload = join(dir, 'imports', 'second.m4a');
     writeFileSync(secondUpload, 'more bytes');
     const order = [];
-    let releaseFirst;
-    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
     const deps = (name, gate) => ({ dataDir: dir, runFfmpeg: fakeFfmpeg(), summarizer: quietSummarizer(),
-      transcribe: async () => { order.push(`${name}:start`); await gate; order.push(`${name}:end`); return DIARIZED; } });
+      transcribe: async () => {
+        order.push(`${name}:start`);
+        if (name === 'a') startFirst();
+        await gate;
+        order.push(`${name}:end`);
+        return DIARIZED;
+      } });
 
     const a = runImport(db, first, { uploadPath, speakers: true }, deps('a', firstGate));
     const b = runImport(db, second, { uploadPath: secondUpload, speakers: true }, deps('b', null));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    running = [a, b];
+    await Promise.race([firstStarted, a]); // a failed first import rejects here instead of hanging
     assert.equal(meetingProgress(second).stage, 'queued');
     assert.deepEqual(order, ['a:start']);
     releaseFirst();
@@ -249,7 +257,11 @@ test('imports run one at a time: a second import waits as "queued" until the fir
 
     assert.deepEqual(order, ['a:start', 'a:end', 'b:start', 'b:end']);
     assert.equal(db.getMeeting(second).status, 'done');
-  } finally { cleanup(); }
+  } finally {
+    releaseFirst(); // a failure above must not block the queue for the next tests
+    await Promise.allSettled(running);
+    cleanup();
+  }
 });
 
 test('a failed import frees the import slot for the next one', async () => {

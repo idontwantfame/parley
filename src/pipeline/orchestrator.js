@@ -1,5 +1,6 @@
 import { sharedSpeakerPrefix, transcribeTracks } from './transcribe.js';
 import { STT_PROVIDER_LABELS } from '../adapters/stt/index.js';
+import { distinctNames } from '../store/people.js';
 import { buildTranscript, computeTalkTime } from './summarize.js';
 import { getSummarizer } from '../adapters/summarizer/index.js';
 import { describeSummarizerError } from '../adapters/summarizer/errors.js';
@@ -20,20 +21,37 @@ function withTranscriptionMessage(err, cfg) {
   return err;
 }
 
-function failTranscription(db, meetingId, err, cfg) {
-  db.setTranscriptionComplete(meetingId, false);
-  db.setMeetingStatus(meetingId, 'transcription_failed');
+const speakingTurns = (count) => `${count} speaking turn${count === 1 ? '' : 's'}`;
+
+// `previous` is the meeting's row from before this run. A finished meeting (its
+// incomplete transcript was being retried) keeps its transcript, notes and status.
+function failTranscription(db, previous, err, cfg) {
+  if (previous.status === 'done') {
+    db.setMeetingStatus(previous.id, 'done');
+  } else {
+    db.setTranscriptionComplete(previous.id, false);
+    db.setMeetingStatus(previous.id, 'transcription_failed');
+  }
   return withTranscriptionMessage(err, cfg);
+}
+
+// Is this incomplete result worse than the transcript a retry would replace?
+function isWorse(db, previous, utterances, failures) {
+  if (failures.length === 0 || !db.hasUtterances(previous.id)) return false;
+  return previous.transcription_failures === null
+    ? utterances.length < db.listUtterances(previous.id).length
+    : failures.length > previous.transcription_failures;
 }
 
 // Transcribe every track and persist the utterances. Throws (with a
 // userMessage) when nothing usable came back or the transcript can't be saved.
-async function transcribeAndStore(db, meetingId, opts, transcribe) {
+async function transcribeAndStore(db, previous, opts, transcribe) {
+  const meetingId = previous.id;
   let result;
   try {
     result = await transcribe(opts.tracks, { ...opts.cfg, transcriptionVocabulary: getVocabulary(db) });
   } catch (err) {
-    throw failTranscription(db, meetingId, err, opts.cfg);
+    throw failTranscription(db, previous, err, opts.cfg);
   }
   // transcribeTracks returns { utterances, failures }, but opts.transcribe is an
   // injectable seam other callers/tests still use to return a bare array.
@@ -47,15 +65,30 @@ async function transcribeAndStore(db, meetingId, opts, transcribe) {
   const sharedMicFailure = failures.find(({ userId }) => opts.cfg.sharedMicUserIds?.includes(userId));
   if (sharedMicFailure) {
     const { displayName, error } = sharedMicFailure;
-    const err = failTranscription(db, meetingId,
+    const err = failTranscription(db, previous,
       new Error(`Could not separate voices on ${displayName}'s shared mic: ${error}`), { sttProvider: 'sidecar' });
     err.userMessage = `Could not separate the voices on ${displayName}'s shared microphone (${error}). `
       + 'Enable speaker detection on the transcription sidecar, or turn off Shared microphone for this speaker in Settings, then retry.';
     throw err;
   }
+  if (isWorse(db, previous, utterances, failures)) {
+    // Its status from before the run; 'processing' was left by a crash.
+    db.setMeetingStatus(meetingId, previous.status === 'processing' ? 'summary_failed' : previous.status);
+    const err = new Error(`${speakingTurns(failures.length)} failed transcription. First error: ${failures[0].error}`);
+    err.userMessage = `The retry did worse than before, so the earlier transcript was kept. (${err.message})`;
+    throw err;
+  }
+  // Turns that never reached the disk (capture.js) leave no track to fail here.
+  // Without this check a full disk looks like a meeting in which nobody spoke.
+  const lostTurns = previous.lost_turns;
+  if (utterances.length === 0 && failures.length === 0 && lostTurns > 0) {
+    const err = failTranscription(db, previous, new Error(`${speakingTurns(lostTurns)} could not be recorded.`), opts.cfg);
+    err.userMessage = `Recording failed: ${speakingTurns(lostTurns)} could not be recorded. Check the free disk space and Parley's log.`;
+    throw err;
+  }
   if (utterances.length === 0 && failures.length > 0) {
     const err = new Error(`All ${failures.length} track(s) failed transcription. First error: ${failures[0].error}`);
-    throw failTranscription(db, meetingId, err, opts.cfg);
+    throw failTranscription(db, previous, err, opts.cfg);
   }
   const prefix = sharedSpeakerPrefix(meetingId);
   const sharedSpeakers = new Map();
@@ -63,9 +96,9 @@ async function transcribeAndStore(db, meetingId, opts, transcribe) {
     if (userId.startsWith(prefix)) sharedSpeakers.set(userId, displayName);
   }
   try {
-    db.replaceUtterances(meetingId, utterances, { complete: failures.length === 0, sharedSpeakers });
+    db.replaceUtterances(meetingId, utterances, { complete: failures.length === 0, failures: failures.length, sharedSpeakers });
   } catch (err) {
-    db.setMeetingStatus(meetingId, 'transcription_failed');
+    db.setMeetingStatus(meetingId, previous.status === 'done' ? 'done' : 'transcription_failed');
     err.userMessage = `Transcription could not be saved safely. (${err.message})`;
     throw err;
   }
@@ -84,10 +117,11 @@ async function runMeeting(db, meetingId, opts, progress) {
       if (failed) progress.failed += count;
     },
   }));
+  const previous = db.getMeeting(meetingId);
   db.setMeetingStatus(meetingId, 'processing');
 
   const transcribeStart = Date.now();
-  const { utterances, failures, needsSpeakerReview } = await transcribeAndStore(db, meetingId, opts, transcribe);
+  const { utterances, failures, needsSpeakerReview } = await transcribeAndStore(db, previous, opts, transcribe);
   const transcribeMs = Date.now() - transcribeStart;
 
   // Nobody actually spoke (bot joined an empty/near-silent channel). Don't
@@ -102,7 +136,7 @@ async function runMeeting(db, meetingId, opts, progress) {
   }
 
   return finishMeeting(db, meetingId, {
-    cfg: opts.cfg, summarizer: opts.summarizer || getSummarizer(opts.cfg), deliver: opts.deliver, progress,
+    cfg: opts.cfg, summarizer: opts.summarizer, deliver: opts.deliver, progress,
     timings: { transcribeMs, tracks: opts.tracks.length },
     retainAudio: async () => {
       if (!opts.cfg.keepAudio || opts.tracks.length === 0) return false;
@@ -117,7 +151,7 @@ export function finishReviewedMeeting(db, meetingId, { cfg, audioDir, deliver })
     try {
       const complete = db.getMeeting(meetingId).transcription_complete === 1;
       const result = await finishMeeting(db, meetingId, {
-        cfg, summarizer: getSummarizer(cfg), deliver, progress,
+        cfg, deliver, progress,
         retainAudio: async () => {
           if (!cfg.keepAudio) return false;
           progress.stage = 'archiving';
@@ -139,23 +173,27 @@ export function finishReviewedMeeting(db, meetingId, { cfg, audioDir, deliver })
 
 // What the summarizer is given: the merged transcript plus meeting context.
 function summaryInput(db, meeting, cfg) {
+  const attendees = db.listAttendees(meeting.id);
   const speakers = db.listUtterances(meeting.id).map((u) => ({
     userId: u.user_id, displayName: u.display_name, startMs: u.start_ms, endMs: u.end_ms, text: u.text,
   }));
   const meta = {
     channelName: meeting.channel_name,
     date: meeting.started_at,
-    attendees: db.listAttendees(meeting.id).map((a) => a.display_name),
+    attendees: distinctNames(attendees),
     summaryLanguage: resolveSummaryLanguage(cfg),
     summaryPrompt: cfg.summaryPrompt,
     campaignContext: campaignContextFor(db, meeting),
   };
-  return { transcript: buildTranscript(speakers), talktime: computeTalkTime(speakers), meta };
+  return { transcript: buildTranscript(speakers, attendees), talktime: computeTalkTime(speakers, attendees), meta };
 }
 
-async function summarizeOrFail(db, meetingId, summarizer, { transcript, meta }, cfg) {
+// `injected` replaces the configured summarizer (tests). Building one can fail
+// as well (missing key), so it belongs to the step whose failures are handled.
+async function summarizeOrFail(db, meetingId, injected, { transcript, meta }, cfg) {
   try {
-    return await summarizer.summarize(transcript, meta);
+    const summarizer = injected ?? getSummarizer(cfg);
+    return { summarizer, notes: await summarizer.summarize(transcript, meta) };
   } catch (err) {
     db.setMeetingStatus(meetingId, 'summary_failed');
     // A failed summary must not stop the transcript archive.
@@ -188,12 +226,12 @@ async function foldIntoCampaign(db, meeting, { cfg, summarizer, progress }) {
  * it into its campaign journal. Shared by recorded and imported meetings.
  * Throws with a userMessage (status summary_failed) when summarizing fails.
  */
-export async function finishMeeting(db, meetingId, { cfg, summarizer, deliver = null, progress, timings = {}, retainAudio }) {
+export async function finishMeeting(db, meetingId, { cfg, summarizer: injected, deliver = null, progress, timings = {}, retainAudio }) {
   const meeting = db.getMeeting(meetingId);
   const input = summaryInput(db, meeting, cfg);
   progress.stage = 'summarizing';
   const summarizeStart = Date.now();
-  const notes = await summarizeOrFail(db, meetingId, summarizer, input, cfg);
+  const { summarizer, notes } = await summarizeOrFail(db, meetingId, injected, input, cfg);
   const summarizeMs = Date.now() - summarizeStart;
   const { transcribeMs, ...rest } = timings;
   const transcriptionLog = transcribeMs == null ? '' : `transcribe ${transcribeMs}ms (${rest.tracks} tracks), `;
@@ -211,7 +249,7 @@ export async function finishMeeting(db, meetingId, { cfg, summarizer, deliver = 
     { transcribeMs, summarizeMs, ...rest });
   const audioRetained = await retainAudio();
   db.setAudioRetained(meetingId, audioRetained);
-  db.setMeetingStatus(meetingId, 'done', new Date().toISOString());
+  db.setMeetingDone(meetingId);
   const exportResult = await autoExportMeeting(db, meetingId);
 
   // Delivery is the last step and runs AFTER the summary is safely persisted, so

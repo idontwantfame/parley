@@ -73,6 +73,25 @@ const STATS_LABELS = {
   zh: ['会议时长', '发言人数', '总词数'],
 };
 
+const MISSING_TURNS_LABELS = {
+  en: 'Incomplete notes – speaking turns missing',
+  de: 'Unvollständige Notizen – fehlende Wortbeiträge',
+  es: 'Notas incompletas – intervenciones que faltan',
+  fr: 'Notes incomplètes – interventions manquantes',
+  it: 'Note incomplete – interventi mancanti',
+  nl: 'Onvolledige notities – ontbrekende spreekbeurten',
+  pl: 'Niepełne notatki – brakujące wypowiedzi',
+  pt: 'Notas incompletas – intervenções em falta',
+  ru: 'Неполные заметки – пропущено реплик',
+  ja: '記録が不完全です – 欠けている発言数',
+  zh: '记录不完整 – 缺少的发言数',
+};
+
+/** Speaking turns of a meeting that are in neither its transcript nor its notes. */
+export function missingTurns(meeting) {
+  return (meeting?.lost_turns ?? 0) + (meeting?.transcription_failures ?? 0);
+}
+
 // Use localized units, including hours for long meetings.
 function duration(ms, lang) {
   const seconds = Math.floor(ms / 1000);
@@ -116,6 +135,7 @@ function sectionsFor(notes, talktime, meta = {}) {
   const sections = [notes.title
     ? { heading: `# 📝 ${notes.title}`, lines: [`_${header}_`] }
     : { heading: `# 📝 ${header}`, lines: [] }];
+  if (meta.missingTurns > 0) sections[0].lines.push(`⚠️ ${MISSING_TURNS_LABELS[lang]}: ${meta.missingTurns}`);
   sections.push({ heading: `## 📌 ${label.summary}`, lines: [notes.tldr || `_${label.none}_`] });
 
   if (notes.topics?.length) {

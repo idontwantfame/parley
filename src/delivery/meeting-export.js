@@ -24,6 +24,8 @@ export function meetingExportBasename(meeting) {
   return `meeting-${meeting.id}-${date}`;
 }
 
+const speakingTurns = (count) => `${count} speaking turn${count === 1 ? '' : 's'}`;
+
 export function renderMeetingMarkdown({ meeting, summary, attendees, utterances }) {
   const date = (meeting.started_at || '').slice(0, 10);
   const lines = [`# ${summary?.notes?.title || meeting.channel_name || 'Meeting'} — ${date}`, ''];
@@ -32,8 +34,12 @@ export function renderMeetingMarkdown({ meeting, summary, attendees, utterances 
   if (meeting.ended_at) lines.push(`**Ended:** ${meeting.ended_at}`, '');
   lines.push(`**Status:** ${meeting.status}`, '');
   if (meeting.transcription_complete === 0) {
-    lines.push('> Transcript is incomplete: one or more audio tracks could not be transcribed.', '');
+    const missing = meeting.transcription_failures
+      ? `${speakingTurns(meeting.transcription_failures)} could not be transcribed.`
+      : 'one or more audio tracks could not be transcribed.';
+    lines.push(`> Transcript is incomplete: ${missing}`, '');
   }
+  if (meeting.lost_turns > 0) lines.push(`> ${speakingTurns(meeting.lost_turns)} could not be recorded, so this transcript has gaps.`, '');
   if (meeting.status === 'summary_failed') {
     lines.push('> Summarisation failed. The available transcript is preserved below.', '');
   } else if (summary?.notes) {

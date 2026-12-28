@@ -1,5 +1,5 @@
 import { ChannelType } from 'discord.js';
-import { renderNotesChunks } from './discord-notes.js';
+import { missingTurns, renderNotesChunks } from './discord-notes.js';
 import { resolveSummaryLanguage } from '../adapters/summarizer/languages.js';
 import { config } from '../config/env.js';
 import { QUIET_MESSAGE } from './discord-safe.js';
@@ -23,6 +23,12 @@ function meetingLink(base, id) {
 export function speakerReviewNotice(meetingId, base = config.notesBaseUrl) {
   const link = meetingLink(base, meetingId);
   return `🎙️ Meeting ${meetingId} is transcribed. An admin needs to name the voices on the shared microphone in Parley before the notes are posted.${link ? `\n${link}` : ''}`;
+}
+
+// Posted once, as soon as a speaking turn can't be saved or decoded, so people
+// can react while the meeting is still running. The details are in the log.
+export function recordingBrokenNotice(meetingId) {
+  return `⚠️ I can't record everything in meeting ${meetingId}: some speech could not be saved. Please ask an admin to check the free disk space and Parley's log.`;
 }
 
 // Discord rejects thread names over 100 characters (and the post would then
@@ -70,6 +76,7 @@ export async function postNotes({ client, meeting, cfg, notes, talktime }) {
     date: meeting.started_at,
     endedAt: meeting.ended_at,
     summaryLanguage: language,
+    missingTurns: missingTurns(meeting),
   });
 
   let target = channel;
