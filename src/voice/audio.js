@@ -1,7 +1,8 @@
 import { stat } from 'node:fs/promises';
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream, readdirSync, statSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { Readable } from 'node:stream';
+import { join } from 'node:path';
 
 // Filenames live under audio/<meetingId>/, so userId+startMs is enough and avoids
 // the underscore-in-channel-name parsing bug of the old implementation.
@@ -15,6 +16,15 @@ export function parsePcmName(name) {
   return { userId: base.slice(0, idx), startMs: Number(base.slice(idx + 1)) };
 }
 
+/**
+ * Is this file of an audio folder a recorded speaking turn? A crash leaves
+ * empty ones behind, which a provider would refuse (or invent text for).
+ */
+export function isRecordedTurn(audioDir, name) {
+  if (!name.endsWith('.pcm')) return false;
+  try { return statSync(join(audioDir, name)).size > 0; } catch { return false; } // removed meanwhile
+}
+
 // The captured PCM is always s16le/16kHz/mono, so a valid WAV is just this
 // 44-byte RIFF/fmt/data header followed by the raw PCM bytes — no ffmpeg needed.
 const CHANNELS = 1;
@@ -22,6 +32,16 @@ const SAMPLE_RATE = 16000;
 const BITS_PER_SAMPLE = 16;
 const BLOCK_ALIGN = (CHANNELS * BITS_PER_SAMPLE) / 8; // 2
 const BYTE_RATE = SAMPLE_RATE * BLOCK_ALIGN; // 32000
+
+/** When the audio in this folder ends (epoch ms): the latest turn's start plus its length. Null without any. */
+export function recordedUntilMs(audioDir) {
+  let names = [];
+  try { names = readdirSync(audioDir); } catch { return null; } // no audio was saved
+  const ends = names.filter((name) => isRecordedTurn(audioDir, name)).map((name) => (
+    parsePcmName(name).startMs + Math.floor(statSync(join(audioDir, name)).size / (BYTE_RATE / 1000))
+  )).filter(Number.isFinite);
+  return ends.length ? Math.max(...ends) : null;
+}
 
 export function wavHeader(dataLength) {
   const buf = Buffer.alloc(44);

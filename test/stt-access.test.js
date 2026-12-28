@@ -72,6 +72,15 @@ test('a sidecar that stays busy is given up on after a bounded number of waits',
   assert.match(err.message, /busy/);
 });
 
+test('an import, which may run for hours, also waits longer for a free place', async () => {
+  let calls = 0;
+  const fetchImpl = async () => { calls++; return calls <= 100 ? busy() : ok(); };
+  const deps = { baseUrl: 'http://x', fetchImpl, readFile: fakeRead, retries: 0, sleep: async () => {} };
+  assert.equal((await transcribeFile('/tmp/a.wav', {}, { ...deps, timeoutMs: 3 * 3_600_000 })).text, 'ok');
+  calls = -10_000;
+  await assert.rejects(transcribeFile('/tmp/a.wav', {}, { ...deps, timeoutMs: 3 * 3_600_000 }), /busy/, 'but not forever');
+});
+
 test('a 503 that is not "busy" keeps the ordinary retry behaviour', async () => {
   let calls = 0;
   const fetchImpl = async () => { calls++; return new Response('{"detail":"model crashed"}', { status: 503 }); };

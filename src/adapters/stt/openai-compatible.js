@@ -1,4 +1,5 @@
-import { errorBodySnippet, fileBlob, isTimeoutError, uploadName } from '../http.js';
+import { joinTranscripts, uploadParts } from './split-upload.js';
+import { errorBodySnippet, fileBlob, isTimeoutError, requireTranscript, uploadName } from '../http.js';
 
 // One adapter for every OpenAI-compatible speech-to-text endpoint
 // (POST {baseUrl}/audio/transcriptions). OpenAI and other OpenAI-compatible
@@ -18,6 +19,25 @@ const TEXT_ONLY_MODELS = /^gpt-.*transcribe/i;
 const LANGUAGE_LIST_MODELS = new Set(['gpt-transcribe']);
 // Client errors that a later attempt can get past; other 4xx fail the same way again.
 const RETRYABLE_CLIENT_STATUS = new Set([408, 429]);
+// A 429 for a used-up quota lasts until someone pays; waiting is no use.
+const QUOTA_USED_UP = /insufficient_quota/;
+const ERROR_BODY_CHARS = 4000; // read from an error reply
+const ERROR_MESSAGE_CHARS = 200; // shown to people
+
+const DEFAULT_RETRIES = 4;
+const BACKOFF_BASE_MS = 1_000; // doubled after each failed attempt
+const BACKOFF_JITTER = 0.25;
+const RETRY_AFTER_MAX_MS = 120_000; // asked to wait longer than this: give up instead
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Retry-After in ms (seconds or an HTTP date), or null when absent or unreadable.
+function retryAfterMs(header, now) {
+  if (!header) return null;
+  const seconds = Number(header);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - now;
+  return ms > 0 ? ms : null;
+}
 
 function supportsWordTimestamps(model) {
   return !TEXT_ONLY_MODELS.test(model || '');
@@ -54,11 +74,23 @@ function buildForm(file, filePath, opts) {
 
 export function createOpenAICompatibleSTT({ baseUrl, apiKey, label = 'STT' }, deps = {}) {
   const fetchImpl = deps.fetchImpl || fetch;
-  const retries = deps.retries ?? 1;
+  const retries = deps.retries ?? DEFAULT_RETRIES;
+  const sleep = deps.sleep ?? defaultSleep;
+  const now = deps.now ?? Date.now;
+  const random = deps.random ?? Math.random;
   // Cloud transcription is fast, but a cold connection or
   // a large file warrants headroom. Far below the sidecar's CPU-bound ceiling.
   const timeoutMs = deps.timeoutMs ?? 120_000;
   const url = `${String(baseUrl).replace(/\/+$/, '')}/audio/transcriptions`;
+
+  // Shared by all requests of a meeting: its turns are sent in parallel, and a
+  // rate limit that one of them hits applies to all.
+  let pausedUntil = 0;
+  let isDown = false; // the last request used up all its attempts
+
+  async function waitForRateLimit() {
+    while (pausedUntil > now()) await sleep(pausedUntil - now());
+  }
 
   async function post(file, filePath, opts) {
     const res = await fetchImpl(url, {
@@ -67,30 +99,51 @@ export function createOpenAICompatibleSTT({ baseUrl, apiKey, label = 'STT' }, de
       body: buildForm(file, filePath, opts),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (res.ok) return res.json();
-    const body = await errorBodySnippet(res);
+    if (res.ok) return requireTranscript(await res.json(), label);
+    // The code for a used-up quota comes after a long message.
+    const reply = await errorBodySnippet(res, ERROR_BODY_CHARS);
+    const body = reply.slice(0, ERROR_MESSAGE_CHARS);
     // A 4xx (bad key, unsupported parameter, quota) fails the same way again;
     // a rate limit or request timeout may not.
+    const waitMs = retryAfterMs(res.headers?.get?.('retry-after'), now());
+    const isPermanent = (res.status < 500 && !RETRYABLE_CLIENT_STATUS.has(res.status))
+      || QUOTA_USED_UP.test(reply) || waitMs > RETRY_AFTER_MAX_MS;
     throw Object.assign(new Error(`${label} HTTP ${res.status}${body ? `: ${body}` : ''}`),
-      { status: res.status, noRetry: res.status < 500 && !RETRYABLE_CLIENT_STATUS.has(res.status) });
+      { status: res.status, noRetry: isPermanent, waitMs });
   }
 
-  return async function transcribe(filePath, opts = {}) {
-    if (!apiKey) throw new Error(`${label}: API key is not set.`);
-    const file = await fileBlob(filePath, deps);
-    let lastErr;
-    for (let attempt = 0; attempt <= retries; attempt++) {
+  // One file, with all its attempts.
+  async function transcribePart(file, filePath, opts) {
+    for (let attempt = 0; ; attempt++) {
+      await waitForRateLimit();
       try {
         const json = await post(file, filePath, opts);
+        isDown = false;
         const durationSec = supportsWordTimestamps(opts.model) ? null : await wavDurationSec(file);
         return normalize(json, { durationSec });
       } catch (err) {
         if (isTimeoutError(err)) throw new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`, { cause: err });
-        lastErr = err;
-        if (err?.noRetry) break;
+        if (err?.noRetry) throw err;
+        // A meeting has hundreds of turns. Once one of them has waited in vain,
+        // the others only try twice until the provider answers again.
+        if (attempt >= (isDown ? Math.min(1, retries) : retries)) {
+          isDown = true;
+          throw err;
+        }
+        const wait = Math.round((err.waitMs ?? BACKOFF_BASE_MS * 2 ** attempt) * (1 + BACKOFF_JITTER * random()));
+        if (err.status === 429) pausedUntil = Math.max(pausedUntil, now() + wait);
+        else await sleep(wait);
       }
     }
-    throw lastErr;
+  }
+
+  return async function transcribe(filePath, opts = {}) {
+    if (!apiKey) throw new Error(`${label}: API key is not set.`);
+    const results = [];
+    for (const { blob, offsetSec } of await uploadParts(await fileBlob(filePath, deps))) {
+      results.push({ transcript: await transcribePart(blob, filePath, opts), offsetSec });
+    }
+    return joinTranscripts(results);
   };
 }
 

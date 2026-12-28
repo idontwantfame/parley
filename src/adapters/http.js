@@ -71,6 +71,16 @@ export async function errorBodySnippet(res, max = 200) {
 }
 
 /**
+ * A speech-to-text reply, checked: an empty `text` means nobody spoke, so a
+ * reply without any transcript must not pass for one (the caller would then
+ * discard the recording as silent). Asking again would not help.
+ */
+export function requireTranscript(json, label) {
+  if (typeof json?.text === 'string' || Array.isArray(json?.segments)) return json;
+  throw Object.assign(new Error(`${label} sent no transcript in its reply.`), { noRetry: true });
+}
+
+/**
  * Run `work`, turning a timeout into an error that says who didn't answer and
  * for how long (instead of undici's bare "fetch failed").
  */

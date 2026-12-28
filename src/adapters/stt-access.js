@@ -21,9 +21,13 @@ export function sidecarRefusal(status, detail) {
 
 // A busy sidecar (503 {"detail":"busy"}) is asked again after Retry-After
 // seconds (plus up to 50% jitter), at most BUSY_MAX_WAITS times or
-// BUSY_MAX_TOTAL_MS in all; these waits are not failures of the track.
+// BUSY_MAX_TOTAL_MS in all; these waits are not failures of the track. The
+// sidecar itself holds a request for up to a minute before it says busy, so ten
+// waits are about the ten minutes a speaking turn may take. A request that may
+// take longer (an import) gets proportionally more.
 export const BUSY_MAX_WAITS = 10;
 const BUSY_MAX_TOTAL_MS = 4 * 60 * 1000;
+const BUSY_BASE_TIMEOUT_MS = 10 * 60 * 1000;
 const BUSY_DEFAULT_MS = 5000;
 const BUSY_MIN_MS = 1000;
 const BUSY_MAX_MS = 30_000;
@@ -39,16 +43,17 @@ export function retryAfterMs(header) {
 }
 
 /**
- * Tracks the busy waits of one request. next(delayMs) → the jittered wait in
- * ms, or null when the budget is spent.
+ * Tracks the busy waits of one request that may take `timeoutMs`. next(delayMs)
+ * → the jittered wait in ms, or null when the budget is spent.
  */
-export function busyBudget(random = Math.random) {
+export function busyBudget({ random = Math.random, timeoutMs = BUSY_BASE_TIMEOUT_MS } = {}) {
+  const share = Math.max(1, timeoutMs / BUSY_BASE_TIMEOUT_MS);
   let waits = 0;
   let total = 0;
   return {
     next(delayMs) {
       const wait = Math.round(delayMs * (1 + BUSY_JITTER * random()));
-      if (waits >= BUSY_MAX_WAITS || total + wait > BUSY_MAX_TOTAL_MS) return null;
+      if (waits >= BUSY_MAX_WAITS * share || total + wait > BUSY_MAX_TOTAL_MS * share) return null;
       waits += 1;
       total += wait;
       return wait;

@@ -1,5 +1,5 @@
 import { config } from '../config/env.js';
-import { errorBodySnippet, fetchWithTimeouts, fileBlob, isTimeoutError, uploadName } from './http.js';
+import { errorBodySnippet, fetchWithTimeouts, fileBlob, isTimeoutError, requireTranscript, uploadName } from './http.js';
 import {
   busyBudget, isBusyReply, retryAfterMs, sidecarRefusal, sttAuthHeaders, SIDECAR_KEY_REJECTED, SIDECAR_NEEDS_KEY,
 } from './stt-access.js';
@@ -56,7 +56,7 @@ async function postTrack(url, file, filePath, opts, { fetchImpl, timeoutMs }) {
   if (opts.vocabulary) form.append('vocabulary', opts.vocabulary);
   appendDiarization(form, opts);
   const res = await fetchImpl(url, { method: 'POST', body: form, headers: sttAuthHeaders(), signal: AbortSignal.timeout(timeoutMs) });
-  if (res.ok) return res.json();
+  if (res.ok) return requireTranscript(await res.json(), 'STT sidecar');
   // Always consume the body so the connection is released, and keep the
   // sidecar's reason (e.g. {"detail":"Unsupported model"}) for the user.
   const detail = sidecarErrorDetail(await errorBodySnippet(res, 1000)).slice(0, ERROR_DETAIL_MAX);
@@ -72,7 +72,7 @@ export async function transcribeFile(filePath, opts = {}, deps = {}) {
   const retries = deps.retries ?? 1;
   const backoffMs = deps.backoffMs ?? 500;
   const sleep = deps.sleep ?? defaultSleep;
-  const busy = busyBudget(deps.random);
+  const busy = busyBudget({ random: deps.random, timeoutMs });
   const file = await fileBlob(filePath, deps);
   let attempt = 0;
   for (;;) {
