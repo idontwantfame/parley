@@ -5,7 +5,7 @@
 // already serve that role — so the document tracks world state and stays
 // compact instead of growing with every session.
 import { getSummarizer } from '../adapters/summarizer/index.js';
-import { resolveSummaryLanguage, summaryLanguageInstruction } from '../adapters/summarizer/languages.js';
+import { isInOtherScript, languageReminder, resolveSummaryLanguage, summaryLanguageInstruction } from '../adapters/summarizer/languages.js';
 import { describeSummarizerError } from '../adapters/summarizer/errors.js';
 import { getGuildConfig } from '../store/config.js';
 import { distinctNames } from '../store/people.js';
@@ -52,7 +52,12 @@ ${journal?.trim() || EMPTY_JOURNAL}
 
 <session_material>
 ${transcript}
-</session_material>`;
+</session_material>${journalReminder(summaryLanguage)}`;
+}
+
+function journalReminder(language) {
+  const reminder = languageReminder(language);
+  return reminder && `${reminder} This includes entries already in the journal: translate those that are in another language. Only the ## headings stay as given.`;
 }
 
 // Models sometimes wrap the document in a fence or add a sentence before it.
@@ -80,7 +85,7 @@ const headingKey = (heading) => heading.replace(/\s+/g, ' ').trim().toLowerCase(
 
 // Guard against a model reply that would wipe out the journal: a refusal, an
 // error string, or a truncated rewrite. Throws with a readable reason.
-export function checkJournalUpdate(previous, next) {
+export function checkJournalUpdate(previous, next, language) {
   if (!/^## /m.test(next)) {
     throw new Error('The model did not return a journal (no sections found).');
   }
@@ -94,6 +99,12 @@ export function checkJournalUpdate(previous, next) {
   const missing = headingsOf(prev).filter((h) => !kept.has(headingKey(h)));
   if (missing.length) {
     throw new Error(`The model's journal is missing ${missing.map((h) => `"${h}"`).join(', ')} from the current one (the reply was probably cut off), so it was rejected to avoid losing notes.`);
+  }
+  // Everything in the journal is given to the model again with the next session,
+  // so text in a wrong language would spread from here.
+  const known = new Set(prev.split('\n'));
+  if (next.split('\n').some((line) => !known.has(line) && isInOtherScript(line, language))) {
+    throw new Error('The model wrote a part of the journal in another language, so it was rejected. Run Update journal again.');
   }
 }
 
@@ -225,7 +236,7 @@ async function foldIntoJournal(db, { meeting, campaign, utterances }, { cfg, sum
     condenseTo: previous?.length > limit * CONDENSE_FROM ? Math.round(limit * CONDENSE_TO) : null,
   });
   const next = cleanJournal(await summarizer.ask(prompt));
-  checkJournalUpdate(previous, next);
+  checkJournalUpdate(previous, next, resolveSummaryLanguage(cfg));
   if (db.getCampaign(campaign.id)?.journal !== campaign.journal || db.getMeeting(meeting.id)?.campaign_id !== campaign.id) {
     throw new Error('The journal or session changed during the update. Run Update journal again.');
   }

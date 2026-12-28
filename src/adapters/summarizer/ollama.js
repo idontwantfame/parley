@@ -1,6 +1,6 @@
 import { NOTES_SCHEMA } from './gemini.js';
 import { normalizeNotes, summaryPrompt } from './notes.js';
-import { summaryLanguageInstruction } from './languages.js';
+import { isInOtherScript, languageName, languageReminder, summaryLanguageInstruction } from './languages.js';
 import { withRetry } from './errors.js';
 import { fetchWithTimeouts } from '../http.js';
 import { streamOllamaChat, FIRST_TOKEN_TIMEOUT_MS, IDLE_TIMEOUT_MS } from './ollama-stream.js';
@@ -35,6 +35,8 @@ const transcriptRoom = (instructions, answerTokens) => CONTEXT_TOKENS - RESERVED
 
 /** True when a summary prompt leaves no useful room for a transcript. */
 export const isPromptTooLongForOllama = (prompt) => transcriptRoom(`${prompt}\n${PART_RULES}`, PART_TOKENS) < MIN_TRANSCRIPT_TOKENS;
+
+const TRANSLATION_ATTEMPTS = 2;
 
 const PROMPT_TOO_LONG = 'The summary prompt is too long for Ollama: it leaves no room for the transcript. Shorten it in Settings.';
 const OVERVIEW_GROUP_SIZE = 8;
@@ -91,6 +93,13 @@ function combineNotes(parts, tldr) {
   };
 }
 
+// The texts a reader sees. Names of people may be in any alphabet.
+const textsOf = (notes) => [notes.title, notes.tldr, ...notes.topics.flatMap(({ title, points }) => [title, ...points]),
+  ...notes.decisions, ...notes.openQuestions, ...notes.actionItems.map(({ task }) => task)];
+const isInWrongScript = (notes, language) => textsOf(notes).some((text) => isInOtherScript(text, language));
+const entryCounts = ({ topics, decisions, openQuestions, actionItems }) =>
+  [...topics.map(({ points }) => points.length), 'topics', decisions.length, openQuestions.length, actionItems.length].join();
+
 export class OllamaSummarizer {
   constructor(model, url = config.ollama.url, fetchImpl, {
     overviewPrompt, think = false, firstTokenMs = FIRST_TOKEN_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS,
@@ -142,13 +151,32 @@ export class OllamaSummarizer {
     return JSON.parse(body.message?.content ?? '');
   }
 
-  async structuredNotes(prompt, numPredict) {
+  async structuredNotes(prompt, numPredict, language) {
     const notes = await this.structuredResponse(prompt, NOTES_SCHEMA, numPredict);
     if (typeof notes?.tldr !== 'string' ||
         !['topics', 'decisions', 'openQuestions', 'actionItems'].every((key) => Array.isArray(notes[key]))) {
       throw new Error('Ollama returned an incomplete meeting notes object.');
     }
-    return normalizeNotes(notes);
+    return this.inLanguage(normalizeNotes(notes), numPredict, language);
+  }
+
+  // Notes that came out in another alphabet, translated. If that fails, they
+  // stay as they are: notes in the wrong language are better than none.
+  async inLanguage(notes, numPredict, language) {
+    if (!isInWrongScript(notes, language)) return notes;
+    const prompt = `Translate every text in this JSON object to ${languageName(language)}. Keep its structure, all of its entries and the names of people and places. Return only the JSON object.\n\n${JSON.stringify(notes)}${languageReminder(language)}`;
+    for (let attempt = 0; attempt < TRANSLATION_ATTEMPTS; attempt++) {
+      try {
+        const translated = normalizeNotes(await this.structuredResponse(prompt, NOTES_SCHEMA, numPredict));
+        if (entryCounts(translated) === entryCounts(notes) && !isInWrongScript(translated, language)) {
+          return { ...translated, actionItems: translated.actionItems.map((item, i) => ({ ...item, assignee: notes.actionItems[i].assignee })) };
+        }
+      } catch (err) {
+        console.warn(`[ollama] could not translate a part of the notes: ${err.message}`);
+      }
+    }
+    console.warn(`[ollama] a part of the notes is not in ${languageName(language)}. Regenerate the summary, or choose another model if this happens often.`);
+    return notes;
   }
 
   async combineOverviews(parts, meta, onProgress) {
@@ -168,13 +196,13 @@ export class OllamaSummarizer {
           continue;
         }
         const input = group.map((overview) => overview.slice(0, 600)).join('\n');
-        const prompt = `${this.overviewPrompt}${language}\n\n${stage} Return only one plain-text paragraph, at most ${maxSentences} sentences, without a title or JSON.\n\n${input}`;
+        const prompt = `${this.overviewPrompt}${language}\n\n${stage} Return only one plain-text paragraph, at most ${maxSentences} sentences, without a title or JSON.\n\n${input}${languageReminder(meta.summaryLanguage)}`;
         const started = performance.now();
         try {
           const reply = await this.chat(prompt, this.generation(extended ? 650 : 360, { temperature: 0.1 }));
           const text = reply.message?.content?.trim() ?? '';
           const overview = conciseOverview(text, maxSentences) || (reply.done_reason === 'stop' ? text : '');
-          if (!overview) throw new Error('Empty overview');
+          if (!overview || isInOtherScript(overview, meta.summaryLanguage)) throw new Error('No usable overview');
           merged.push(overview);
         } catch {
           // The detailed notes can still be saved when overview generation fails.
@@ -204,7 +232,7 @@ export class OllamaSummarizer {
     if (transcript.length <= TRANSCRIPT_CHUNK_SIZE && estimateTokens(transcript) <= transcriptRoom(instructions, NOTES_TOKENS)) {
       onProgress?.({ stage: 'chunks', total: 1, overviewTotal: 0 });
       const started = performance.now();
-      const notes = await this.structuredNotes(`${instructions}\n\nTranscript:\n${transcript}`, NOTES_TOKENS);
+      const notes = await this.structuredNotes(`${instructions}\n\nTranscript:\n${transcript}${languageReminder(meta.summaryLanguage)}`, NOTES_TOKENS, meta.summaryLanguage);
       onProgress?.({ durationMs: Math.round(performance.now() - started) });
       return notes;
     }
@@ -219,8 +247,8 @@ export class OllamaSummarizer {
     for (const [index, chunk] of chunks.entries()) {
       const started = performance.now();
       parts.push(await this.structuredNotes(
-        `${instructions}\n\n${PART_RULES}\n\nTranscript part ${index + 1} of ${chunks.length}:\n${chunk}`,
-        PART_TOKENS,
+        `${instructions}\n\n${PART_RULES}\n\nTranscript part ${index + 1} of ${chunks.length}:\n${chunk}${languageReminder(meta.summaryLanguage)}`,
+        PART_TOKENS, meta.summaryLanguage,
       ));
       onProgress?.({ durationMs: Math.round(performance.now() - started) });
     }
