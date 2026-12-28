@@ -24,6 +24,9 @@ const NOTES_TOKENS = 1800;
 const PART_TOKENS = 1000;
 const EXTRA_ANSWER_TOKENS = 700;
 const MAX_ANSWER_TOKENS = 3000;
+const FREE_TEXT_TOKENS = 1800;
+const TOKENS_PER_CHAR = 0.42; // of an answer; Polish needs about 0.36
+const WINDOW_STEP = 4096;
 const RESERVED_TOKENS = 200; // chat template and the wording around the parts
 const MIN_TRANSCRIPT_TOKENS = 1000; // smaller parts would lose the context of what is said
 const PART_RULES = 'Extract only information supported by this excerpt. Keep each point short and use at most 3 topics, 3 decisions, 3 open questions, and 4 action items for this section.';
@@ -92,6 +95,13 @@ function combineNotes(parts, tldr) {
   };
 }
 
+// The usual window, or a larger one when a request does not fit it. Another size
+// makes Ollama load the model again, so it changes in large steps only.
+function windowFor(prompt, answerTokens) {
+  const needed = estimateTokens(prompt) + answerTokens + RESERVED_TOKENS;
+  return Math.max(CONTEXT_TOKENS, Math.ceil(needed / WINDOW_STEP) * WINDOW_STEP);
+}
+
 export class OllamaSummarizer {
   constructor(model, url = config.ollama.url, fetchImpl, {
     overviewPrompt, think = false, firstTokenMs = FIRST_TOKEN_TIMEOUT_MS, idleMs = IDLE_TIMEOUT_MS,
@@ -122,11 +132,11 @@ export class OllamaSummarizer {
   // Generation settings for a reply of up to `answerTokens`. Thinking off sends
   // think:false; on, the field is left out so the model reasons by default
   // (Ollama rejects think:true for a model that cannot think) and gets room.
-  generation(answerTokens, options = {}) {
+  generation(answerTokens, { window = CONTEXT_TOKENS, ...options } = {}) {
     const reasoning = this.think ? THINKING_TOKENS : 0;
     return {
       ...(this.think ? {} : { think: false }),
-      options: { num_ctx: CONTEXT_TOKENS + reasoning, num_predict: answerTokens + reasoning, ...options },
+      options: { num_ctx: window + reasoning, num_predict: answerTokens + reasoning, ...options },
     };
   }
 
@@ -229,8 +239,10 @@ export class OllamaSummarizer {
     return combineNotes(parts, await this.combineOverviews(parts, meta, onProgress));
   }
 
-  async ask(prompt) {
-    const body = await this.chat(prompt, this.generation(1800));
+  // `answerChars`: how long the answer may become, for more than a short one.
+  async ask(prompt, { answerChars } = {}) {
+    const tokens = Math.max(FREE_TEXT_TOKENS, Math.ceil((answerChars ?? 0) * TOKENS_PER_CHAR));
+    const body = await this.chat(prompt, this.generation(tokens, answerChars ? { window: windowFor(prompt, tokens) } : {}));
     if (body.done_reason === 'length') throw new Error('Ollama reached its output limit.');
     return stripThinking(body.message?.content ?? '');
   }

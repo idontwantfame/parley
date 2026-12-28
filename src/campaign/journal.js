@@ -236,9 +236,10 @@ async function foldIntoJournal(db, { meeting, campaign, utterances }, { cfg, sum
     condenseTo: previous?.length > limit * CONDENSE_FROM ? Math.round(limit * CONDENSE_TO) : null,
   });
   const language = resolveSummaryLanguage(cfg);
-  let next = cleanJournal(await summarizer.ask(prompt));
+  const ask = async () => cleanJournal(await summarizer.ask(prompt, { answerChars: limit }));
+  let next = await ask();
   // A small model slips into another language now and then, rarely twice.
-  if (hasNewTextInOtherScript(previous, next, language)) next = cleanJournal(await summarizer.ask(prompt));
+  if (hasNewTextInOtherScript(previous, next, language)) next = await ask();
   checkJournalUpdate(previous, next, language);
   if (db.getCampaign(campaign.id)?.journal !== campaign.journal || db.getMeeting(meeting.id)?.campaign_id !== campaign.id) {
     throw new Error('The journal or session changed during the update. Run Update journal again.');

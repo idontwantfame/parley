@@ -52,5 +52,5 @@ export class FallbackSummarizer {
   }
 
   summarize(transcript, meta, options) { return this.#run('summarize', [transcript, meta, options]); }
-  ask(prompt) { return this.#run('ask', [prompt]); }
+  ask(prompt, options) { return this.#run('ask', [prompt, options]); }
 }

@@ -558,3 +558,17 @@ test('a journal close to its limit is condensed by the next update', () => {
   assert.match(buildJournalUpdatePrompt({ ...args, condenseTo: 6000 }), /size limit.*about 6,?000 characters/s);
   assert.doesNotMatch(buildJournalUpdatePrompt(args), /size limit/);
 });
+
+test('a journal update asks for an answer as long as the journal may become', async () => {
+  const { FallbackSummarizer } = await import('../src/adapters/summarizer/fallback.js');
+  const asked = [];
+  const model = { ask: async (_prompt, options) => { asked.push(options); return '## Party\n- **Torin** — wojownik'; } };
+  const db = openDb(':memory:');
+  const campaignId = db.createCampaign({ guildId: 'g', name: 'C' });
+  const id = db.createMeeting({ guildId: 'g', channelId: 'c', channelName: 'x', startedAt: '2026-03-04T05:06:07Z' });
+  db.addUtterance({ meetingId: id, userId: 'u', displayName: 'Al', startMs: 1, endMs: 2, text: 'Odpoczywamy.' });
+  db.setMeetingStatus(id, 'done');
+  db.setMeetingCampaign(id, campaignId);
+  await foldMeetingIntoJournal(db, id, { cfg: { summarizerProvider: 'ollama' }, summarizer: new FallbackSummarizer(model, () => model, {}) });
+  assert.deepEqual(asked, [{ answerChars: 8500 }]);
+});

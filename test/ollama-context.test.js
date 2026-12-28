@@ -77,3 +77,15 @@ test('settings refuse a summary prompt that cannot work with Ollama, but not wit
   assert.equal(validateSetup({ summaryPrompt: SUMMARY_PROMPT }, env, { summarizerProvider: 'ollama' }).ok, true);
   assert.equal(validateSetup({ use_thread: true }, env, { summarizerProvider: 'ollama', summaryPrompt }).ok, true, 'other settings can still be changed');
 });
+
+test('a long journal gets the room its answer needs, in a larger window if necessary', async () => {
+  const { requests, summarizer } = recorder({ message: { content: 'ok' } });
+  await summarizer.ask('Kto otworzył drzwi?');
+  await summarizer.ask('ż'.repeat(3000), { answerChars: 8500 });
+  await summarizer.ask('ż'.repeat(9000), { answerChars: 8500 });
+  const [question, short, long] = requests.map((r) => r.options);
+  assert.deepEqual([question.num_ctx, question.num_predict], [8192, 1800], 'questions stay as they were');
+  assert.ok(short.num_predict >= 8500 * 0.36, 'Polish needs about 0.36 tokens per character');
+  assert.equal(short.num_ctx, 8192, 'the usual window is kept when everything fits');
+  assert.ok(long.num_ctx >= 9000 * 0.6 + long.num_predict, `window of ${long.num_ctx}`);
+});
