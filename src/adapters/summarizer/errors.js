@@ -7,12 +7,23 @@
 // immediately rather than after several silent retries.
 const RETRYABLE_STATUS = new Set([500, 502, 503, 504]);
 
+// Connection problems without any reply (Node reports them as the `cause` of
+// "fetch failed"). NOT_SENT: the request never reached the provider. DROPPED:
+// it may have, and may be billed, so it is sent only once more. Timeouts are in
+// neither list: the first request may still be running.
+const NOT_SENT = new Set(['ECONNREFUSED', 'EAI_AGAIN']);
+const DROPPED = new Set(['ECONNRESET', 'UND_ERR_SOCKET']);
+const TRIES_AFTER_DROP = 2;
+
+const connectionCode = (err) => err?.cause?.code ?? err?.code;
+const isConnectionError = (err) => NOT_SENT.has(connectionCode(err)) || DROPPED.has(connectionCode(err));
+
 export function statusOf(err) {
   return err?.status ?? err?.statusCode ?? err?.response?.status ?? null;
 }
 
 export function isRetryable(err) {
-  return RETRYABLE_STATUS.has(statusOf(err));
+  return RETRYABLE_STATUS.has(statusOf(err)) || isConnectionError(err);
 }
 
 // Build an Error carrying the HTTP status so describeSummarizerError can
@@ -29,6 +40,9 @@ export function httpError(provider, status, bodyText = '') {
 export function describeSummarizerError(err, provider = 'the model') {
   const status = statusOf(err);
   const raw = (err?.message || String(err)).trim();
+  if (isConnectionError(err)) {
+    return `Could not reach ${provider}: the connection failed (${connectionCode(err)}). It was tried again, also without success.`;
+  }
   switch (status) {
     case 401:
     case 403:
@@ -49,7 +63,7 @@ export function describeSummarizerError(err, provider = 'the model') {
 
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Retry fn on transient (5xx) failures with exponential backoff. Non-retryable
+// Retry fn on transient (5xx, connection) failures with exponential backoff. Non-retryable
 // errors (auth, quota, bad request) throw immediately so users hear the real
 // reason fast. sleep is injectable for tests.
 export async function withRetry(fn, { tries = 4, baseMs = 800, sleep = defaultSleep } = {}) {
@@ -59,7 +73,8 @@ export async function withRetry(fn, { tries = 4, baseMs = 800, sleep = defaultSl
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (attempt === tries || !isRetryable(err)) throw err;
+      const allowed = DROPPED.has(connectionCode(err)) ? Math.min(tries, TRIES_AFTER_DROP) : tries;
+      if (attempt >= allowed || !isRetryable(err)) throw err;
       await sleep(baseMs * 2 ** (attempt - 1));
     }
   }

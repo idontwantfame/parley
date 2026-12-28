@@ -24,15 +24,15 @@ const label = (provider, model) => `${provider}:${model || ''}`;
 
 export function getSummarizer(cfg, env = envConfig) {
   const options = { overviewPrompt: cfg.overviewPrompt, think: cfg.ollamaThink };
-  const primary = createAdapter(cfg.summarizerProvider, cfg.summarizerModel, env, options);
+  const makePrimary = () => createAdapter(cfg.summarizerProvider, cfg.summarizerModel, env, options);
   const fbProvider = cfg.summarizerFallbackProvider;
   const fbModel = cfg.summarizerFallbackModel;
   const primaryLabel = label(cfg.summarizerProvider, cfg.summarizerModel);
   const fallbackLabel = label(fbProvider, fbModel);
   // No fallback configured, or it names the same provider+model as the primary
   // (retrying an identical dead endpoint buys nothing) — hand back the bare adapter.
-  if (!fbProvider || fallbackLabel === primaryLabel) return primary;
-  return new FallbackSummarizer(primary, () => createAdapter(fbProvider, fbModel, env, options), {
+  if (!fbProvider || fallbackLabel === primaryLabel) return makePrimary();
+  return new FallbackSummarizer(makePrimary, () => createAdapter(fbProvider, fbModel, env, options), {
     label: primaryLabel,
     fallbackLabel,
   });

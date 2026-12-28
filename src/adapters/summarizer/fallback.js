@@ -4,13 +4,15 @@
 // recording should not be forfeited to one provider's monthly spend cap, a
 // gateway 500, or a region block.
 //
-// The fallback adapter is built lazily, inside the catch, so a fallback whose
-// API key is missing can never break the primary path at construction time.
+// Both adapters are built lazily: a fallback whose API key is missing can never
+// break the primary path, and a primary without a key fails like any other
+// primary failure instead of keeping the fallback from being tried.
 import { describeSummarizerError } from './errors.js';
 
 export class FallbackSummarizer {
+  /** @param primary the adapter, or a function that builds it */
   constructor(primary, makeFallback, { label, fallbackLabel, log = console } = {}) {
-    this.primary = primary;
+    this.makePrimary = typeof primary === 'function' ? primary : () => primary;
     this.makeFallback = makeFallback;
     this.label = label;
     this.fallbackLabel = fallbackLabel;
@@ -22,7 +24,7 @@ export class FallbackSummarizer {
 
   async #run(method, args) {
     try {
-      const out = await this.primary[method](...args);
+      const out = await this.makePrimary()[method](...args);
       this.lastUsed = this.label;
       return out;
     } catch (primaryErr) {

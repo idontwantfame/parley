@@ -5,6 +5,7 @@ import { withRetry } from './errors.js';
 import { fetchWithTimeouts } from '../http.js';
 import { streamOllamaChat, FIRST_TOKEN_TIMEOUT_MS, IDLE_TIMEOUT_MS } from './ollama-stream.js';
 import { stripThinking } from './parse.js';
+import { estimateTokens, splitText } from './token-budget.js';
 import { config } from '../../config/env.js';
 
 const CONTEXT_TOKENS = 8192;
@@ -15,24 +16,30 @@ const CLIENT_TIMEOUT_MARGIN_MS = 60_000;
 // those tokens against num_predict and the context window. Without it the
 // reasoning can use up the whole budget and no notes are written at all.
 const THINKING_TOKENS = 4096;
-const TRANSCRIPT_CHUNK_SIZE = 6500;
+const TRANSCRIPT_CHUNK_SIZE = 6500; // characters, if that many fit
+// Answer tokens for the notes of a whole transcript and of one part of it. When
+// they do not suffice, the request is repeated with more room, up to a maximum.
+const NOTES_TOKENS = 1800;
+const PART_TOKENS = 1000;
+const EXTRA_ANSWER_TOKENS = 700;
+const MAX_ANSWER_TOKENS = 3000;
+const RESERVED_TOKENS = 200; // chat template and the wording around the parts
+const MIN_TRANSCRIPT_TOKENS = 1000; // smaller parts would lose the context of what is said
+const PART_RULES = 'Extract only information supported by this excerpt. Keep each point short and use at most 3 topics, 3 decisions, 3 open questions, and 4 action items for this section.';
+
+const secondAnswerTokens = (answerTokens) => Math.min(answerTokens + EXTRA_ANSWER_TOKENS, MAX_ANSWER_TOKENS);
+
+// Tokens left for the transcript next to these instructions and the answer.
+const transcriptRoom = (instructions, answerTokens) => CONTEXT_TOKENS - RESERVED_TOKENS
+  - estimateTokens(instructions) - secondAnswerTokens(answerTokens);
+
+/** True when a summary prompt leaves no useful room for a transcript. */
+export const isPromptTooLongForOllama = (prompt) => transcriptRoom(`${prompt}\n${PART_RULES}`, PART_TOKENS) < MIN_TRANSCRIPT_TOKENS;
+
+const PROMPT_TOO_LONG = 'The summary prompt is too long for Ollama: it leaves no room for the transcript. Shorten it in Settings.';
 const OVERVIEW_GROUP_SIZE = 8;
 export const DEFAULT_OVERVIEW_PROMPT = 'Write a 2–4 sentence overview using only the chronological summaries below.';
 const overviewSentences = new Intl.Segmenter(undefined, { granularity: 'sentence' });
-
-function splitTranscript(transcript) {
-  const chunks = [];
-  for (let start = 0; start < transcript.length;) {
-    const limit = Math.min(start + TRANSCRIPT_CHUNK_SIZE, transcript.length);
-    const newline = transcript.lastIndexOf('\n', limit - 1);
-    let end = limit < transcript.length && newline > start + TRANSCRIPT_CHUNK_SIZE / 2
-      ? newline + 1 : limit;
-    if (/^[\uD800-\uDBFF]$/.test(transcript[end - 1]) && end < transcript.length) end--;
-    chunks.push(transcript.slice(start, end));
-    start = end;
-  }
-  return chunks;
-}
 
 function overviewRequests(count) {
   let requests = 0;
@@ -96,14 +103,19 @@ export class OllamaSummarizer {
     this.overviewPrompt = overviewPrompt ?? DEFAULT_OVERVIEW_PROMPT;
   }
 
-  chat(prompt, settings = {}) {
-    return withRetry(() => streamOllamaChat({
+  async chat(prompt, settings = {}) {
+    const body = await withRetry(() => streamOllamaChat({
       fetchImpl: this.fetchImpl,
       url: `${this.url}/api/chat`,
       body: { model: this.model, messages: [{ role: 'user', content: prompt }], ...settings },
       firstTokenMs: this.firstTokenMs,
       idleMs: this.idleMs,
     }));
+    const { num_ctx: window, num_predict: answer } = settings.options ?? {};
+    if (body.prompt_eval_count + answer > window) {
+      console.warn(`[ollama] a prompt of ${body.prompt_eval_count} tokens and its answer (up to ${answer}) do not fit the context window of ${window}. Ollama may have left out part of the text.`);
+    }
+    return body;
   }
 
   // Generation settings for a reply of up to `answerTokens`. Thinking off sends
@@ -123,7 +135,7 @@ export class OllamaSummarizer {
     if (body.done_reason === 'length') {
       body = await request(
         `${prompt}\n\nKeep each point to one short sentence. Return a complete JSON object and omit repetitive details.`,
-        Math.min(numPredict + 700, 3000),
+        secondAnswerTokens(numPredict),
       );
     }
     if (body.done_reason === 'length') throw new Error('Ollama reached its output limit while generating meeting notes.');
@@ -175,27 +187,40 @@ export class OllamaSummarizer {
     return overviews[0] ?? '';
   }
 
+  // The instructions for a meeting. The journal of its campaign only helps with
+  // names, so it is left out when there is no room for it.
+  instructionsFor(meta) {
+    const build = (m) => `${summaryPrompt(m)}${summaryLanguageInstruction(m.summaryLanguage)}\n\nAttendees: ${(m.attendees || []).join(', ')}`;
+    const instructions = build(meta);
+    if (!isPromptTooLongForOllama(instructions)) return instructions;
+    const shorter = build({ ...meta, campaignContext: undefined });
+    if (isPromptTooLongForOllama(shorter)) throw new Error(PROMPT_TOO_LONG);
+    console.warn('[ollama] the campaign journal was left out of a summary request: the summary prompt leaves no room for it.');
+    return shorter;
+  }
+
   async summarize(transcript, meta, { onProgress } = {}) {
-    const instructions = `${summaryPrompt(meta)}${summaryLanguageInstruction(meta.summaryLanguage)}\n\nAttendees: ${(meta.attendees || []).join(', ')}`;
-    if (transcript.length <= TRANSCRIPT_CHUNK_SIZE) {
+    const instructions = this.instructionsFor(meta);
+    if (transcript.length <= TRANSCRIPT_CHUNK_SIZE && estimateTokens(transcript) <= transcriptRoom(instructions, NOTES_TOKENS)) {
       onProgress?.({ stage: 'chunks', total: 1, overviewTotal: 0 });
       const started = performance.now();
-      const notes = await this.structuredNotes(`${instructions}\n\nTranscript:\n${transcript}`, 1800);
+      const notes = await this.structuredNotes(`${instructions}\n\nTranscript:\n${transcript}`, NOTES_TOKENS);
       onProgress?.({ durationMs: Math.round(performance.now() - started) });
       return notes;
     }
 
     // Keep each request inside the context window and retain the detailed notes
     // from every excerpt without asking the model to generate them a second time.
-    const chunks = splitTranscript(transcript);
+    const chunks = splitText(transcript, {
+      maxChars: TRANSCRIPT_CHUNK_SIZE, maxTokens: transcriptRoom(`${instructions}\n${PART_RULES}`, PART_TOKENS),
+    });
     onProgress?.({ stage: 'chunks', total: chunks.length, overviewTotal: overviewRequests(chunks.length) });
     const parts = [];
-    const concise = 'Keep each point short and use at most 3 topics, 3 decisions, 3 open questions, and 4 action items for this section.';
     for (const [index, chunk] of chunks.entries()) {
       const started = performance.now();
       parts.push(await this.structuredNotes(
-        `${instructions}\n\nExtract only information supported by this excerpt. ${concise}\n\nTranscript part ${index + 1} of ${chunks.length}:\n${chunk}`,
-        1000,
+        `${instructions}\n\n${PART_RULES}\n\nTranscript part ${index + 1} of ${chunks.length}:\n${chunk}`,
+        PART_TOKENS,
       ));
       onProgress?.({ durationMs: Math.round(performance.now() - started) });
     }

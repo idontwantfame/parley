@@ -126,9 +126,10 @@ async function fetchGemini({ env, fetchImpl, timeoutMs }) {
   let pageToken = '';
   // ListModels pages at 50 by default; ask for the max and follow the cursor.
   for (let page = 0; page < 5; page += 1) {
-    const url = `${GEMINI_BASE}/models?key=${encodeURIComponent(key)}&pageSize=200`
+    const url = `${GEMINI_BASE}/models?pageSize=200`
       + (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : '');
-    const data = await getJson(url, { timeoutMs, fetchImpl });
+    // In a header: proxies and servers write URLs to their logs.
+    const data = await getJson(url, { headers: { 'x-goog-api-key': key }, timeoutMs, fetchImpl });
     for (const m of data?.models || []) {
       if (!m?.supportedGenerationMethods?.includes('generateContent')) continue;
       const id = String(m.name || '').replace(/^models\//, '');

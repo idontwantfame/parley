@@ -16,8 +16,10 @@ const env = {
 // Records the urls a fetcher hits and replays canned bodies keyed by substring.
 function stubFetch(routes) {
   const calls = [];
-  const fetchImpl = async (url) => {
+  const headers = [];
+  const fetchImpl = async (url, init) => {
     calls.push(url);
+    headers.push(init?.headers ?? {});
     for (const [match, body] of Object.entries(routes)) {
       if (url.includes(match)) {
         if (body instanceof Error) throw body;
@@ -26,7 +28,7 @@ function stubFetch(routes) {
     }
     return { ok: false, status: 404, json: async () => ({}), text: async () => 'no route' };
   };
-  return { fetchImpl, calls };
+  return { fetchImpl, calls, headers };
 }
 
 const gemini = (models, nextPageToken) => ({ models, nextPageToken });
@@ -41,9 +43,9 @@ const geminiModel = (name, extra = {}) => ({
 test.beforeEach(() => clearModelCache());
 
 test('gemini catalog follows pages and keeps only text generateContent models', async () => {
-  const { fetchImpl, calls } = stubFetch({
+  const { fetchImpl, calls, headers } = stubFetch({
     'pageToken=next': gemini([geminiModel('gemini-2.5-pro')]),
-    '/models?key=': gemini([
+    '/models?pageSize=200': gemini([
       geminiModel('gemini-2.5-flash'),
       geminiModel('gemini-embedding-001', { supportedGenerationMethods: ['embedContent'] }),
       geminiModel('gemini-2.5-flash-preview-tts'),      // audio out
@@ -56,6 +58,8 @@ test('gemini catalog follows pages and keeps only text generateContent models', 
   assert.deepEqual(cat.models.map((m) => m.id), ['gemini-2.5-flash', 'gemini-2.5-pro']);
   assert.equal(cat.models[0].context, 1048576);
   assert.equal(calls.length, 2, 'followed nextPageToken');
+  assert.ok(calls.every((url) => !url.includes('gk')), 'the key is not part of a URL');
+  assert.deepEqual(headers.map((h) => h['x-goog-api-key']), ['gk', 'gk']);
 });
 
 test('openai catalog drops audio/image/embedding endpoints', async () => {

@@ -66,3 +66,38 @@ test('OpenAISummarizer retries a 503 then parses on success', async () => {
   assert.equal(out.tldr, 'ok');
   assert.equal(calls, 2);
 });
+
+// What Node's fetch throws when there was no reply: a TypeError with a cause.
+const lost = (code) => Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('x'), { code }) });
+
+test('a connection that drops before the reply is tried once more, one that never opened until the tries are used up', async () => {
+  for (const [code, expected] of [['UND_ERR_SOCKET', 2], ['ECONNRESET', 2], ['ECONNREFUSED', 4], ['EAI_AGAIN', 4]]) {
+    let calls = 0;
+    await assert.rejects(withRetry(async () => { calls += 1; throw lost(code); }, { sleep: async () => {} }));
+    assert.equal(calls, expected, code);
+  }
+});
+
+test('a timeout, a wrong host name and an abort are not retried', async () => {
+  const abort = new DOMException('timed out', 'TimeoutError');
+  for (const err of [lost('UND_ERR_HEADERS_TIMEOUT'), lost('UND_ERR_BODY_TIMEOUT'), lost('ENOTFOUND'), abort, new Error('x')]) {
+    assert.equal(isRetryable(err), false, err.cause?.code ?? err.name);
+  }
+});
+
+test('one dropped connection no longer fails the summary', async () => {
+  let calls = 0;
+  const notes = { tldr: 'All good', topics: [], decisions: [], openQuestions: [], actionItems: [] };
+  const fetchImpl = async () => {
+    calls += 1;
+    if (calls === 1) throw lost('UND_ERR_SOCKET');
+    return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(notes) } }] }) };
+  };
+  const result = await new OpenAISummarizer('m', 'http://localhost', 'key', fetchImpl).summarize('hi', {});
+  assert.equal(result.tldr, 'All good');
+  assert.equal(calls, 2);
+});
+
+test('the reason names the connection problem', () => {
+  assert.match(describeSummarizerError(lost('ECONNREFUSED'), 'ollama'), /ollama.*ECONNREFUSED/);
+});

@@ -438,7 +438,7 @@ test('a failed automatic fold leaves a visible, actionable journal error', async
   const db = openDb(':memory:');
   const cid = db.createCampaign({ guildId: 'g', name: 'C' });
   db.linkCampaignChannel(cid, { guildId: 'g', channelId: 'vc' });
-  db.setCampaignJournal(cid, bigJournal(60));
+  db.setCampaignJournal(cid, bigJournal(200));
   const id = db.createMeeting({ guildId: 'g', channelId: 'vc', channelName: 'dnd', startedAt: '2026-01-01T19:00:00Z' });
   const result = await processMeeting(db, id, {
     tracks: [], cfg: CFG, summarizer: recorder(),
@@ -527,4 +527,34 @@ test('recapCampaign reads only the end of the last session, with renamed speaker
   assert.match(tail, /Alexandra: The door slams shut!/);
   assert.doesNotMatch(tail, /line 39\n/);
   assert.match(tail, /line 41\n/);
+});
+
+test('a long journal is still updated by a provider with a large context, but not by Ollama', async () => {
+  const journal = `## Party\n- ${'long '.repeat(1800)}`; // 9,000 characters
+  const update = async (cfg) => {
+    const db = openDb(':memory:');
+    const campaignId = db.createCampaign({ guildId: 'g', name: 'C' });
+    db.setCampaignJournal(campaignId, journal);
+    const id = db.createMeeting({ guildId: 'g', channelId: 'c', channelName: 'x', startedAt: '2026-03-04T05:06:07Z' });
+    db.addUtterance({ meetingId: id, userId: 'u', displayName: 'Al', startMs: 1, endMs: 2, text: 'We rest.' });
+    db.setMeetingStatus(id, 'done');
+    db.setMeetingCampaign(id, campaignId);
+    const prompts = [];
+    const summarizer = { ask: async (p) => { prompts.push(p); return `${journal}\n- rested`; } };
+    await foldMeetingIntoJournal(db, id, { cfg, summarizer }).catch(() => {});
+    return { prompts, journal: db.getCampaign(campaignId).journal };
+  };
+  const cloud = await update({ ...CFG, summarizerProvider: 'gemini' });
+  assert.match(cloud.journal, /rested/);
+  assert.doesNotMatch(cloud.prompts[0], /size limit/);
+  for (const cfg of [{ summarizerProvider: 'ollama' }, { summarizerProvider: 'gemini', summarizerFallbackProvider: 'ollama' }]) {
+    const local = await update({ ...CFG, ...cfg });
+    assert.deepEqual([local.prompts.length, local.journal], [0, journal]);
+  }
+});
+
+test('a journal close to its limit is condensed by the next update', () => {
+  const args = { campaignName: 'C', transcript: 't', sessionNumber: 3, journal: '## Party\n- a' };
+  assert.match(buildJournalUpdatePrompt({ ...args, condenseTo: 6000 }), /size limit.*about 6,?000 characters/s);
+  assert.doesNotMatch(buildJournalUpdatePrompt(args), /size limit/);
 });

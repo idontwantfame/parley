@@ -3,6 +3,7 @@ import { DEFAULT_MODELS } from '../adapters/summarizer/models.js';
 import { LANGUAGE_CODES, SUMMARY_LANGUAGE_VALUES } from '../adapters/summarizer/languages.js';
 import { STT_PROVIDERS, STT_MODELS, sttProviderReady } from '../adapters/stt/index.js';
 import { parseBotName } from '../voice/nickname.js';
+import { isPromptTooLongForOllama } from '../adapters/summarizer/ollama.js';
 
 const WHISPER_MODELS = ['tiny', 'base', 'small', 'medium', 'large-v3', 'large-v3-turbo'];
 
@@ -177,6 +178,12 @@ export function validateSetup(input, env, current = null) {
       return { ok: false, error: `${label} must be non-empty text of at most ${limit.toLocaleString('en-US')} characters.` };
     }
     patch[field] = prompt;
+  }
+
+  const { summarizerProvider, summaryPrompt } = { ...current, ...patch };
+  const changesPrompt = Boolean(patch.summaryPrompt) || patch.summarizerProvider !== undefined;
+  if (changesPrompt && summarizerProvider === 'ollama' && summaryPrompt && isPromptTooLongForOllama(summaryPrompt)) {
+    return { ok: false, error: 'The summary prompt is too long for Ollama: it leaves no room for the transcript. Shorten it first.' };
   }
 
   return { ok: true, patch };

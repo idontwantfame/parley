@@ -1,3 +1,5 @@
+import { personOf, speakerIdentities } from '../store/people.js';
+
 export function formatMs(ms) {
   const total = Math.floor(ms / 1000);
   const mm = String(Math.floor(total / 60)).padStart(2, '0');
@@ -10,35 +12,42 @@ export function formatMs(ms) {
 // the model isn't handed a timestamp and name on every sentence.
 export const TURN_MERGE_GAP_MS = 2000;
 
-function mergeTurns(sorted) {
+function mergeTurns(sorted, identify) {
   const turns = [];
-  for (const u of sorted) {
+  for (const line of sorted) {
+    const u = { ...line, displayName: identify(line).name };
     const last = turns[turns.length - 1];
     if (last && last.displayName === u.displayName && u.startMs - last.endMs <= TURN_MERGE_GAP_MS) {
       turns[turns.length - 1] = { ...last, endMs: Math.max(last.endMs, u.endMs), text: `${last.text} ${u.text}` };
     } else {
-      turns.push({ ...u });
+      turns.push(u);
     }
   }
   return turns;
 }
 
-export function buildTranscript(utterances) {
+// `attendees` (rows) are everyone who was there. With them, people of one name get
+// the same numbers here as in the attendee list, also if one of them never spoke.
+const identitiesIn = (utterances, attendees) => speakerIdentities([...utterances, ...attendees.map(personOf)]);
+
+export function buildTranscript(utterances, attendees = []) {
   if (!utterances.length) return '';
   const sorted = [...utterances].sort((a, b) => a.startMs - b.startMs);
   const origin = sorted[0].startMs;
-  return mergeTurns(sorted)
+  return mergeTurns(sorted, identitiesIn(sorted, attendees))
     .map((u) => `[${formatMs(u.startMs - origin)}] ${u.displayName}: ${u.text}`)
     .join('\n');
 }
 
-export function computeTalkTime(utterances) {
+export function computeTalkTime(utterances, attendees = []) {
+  const identify = identitiesIn(utterances, attendees);
   const by = new Map();
   for (const u of utterances) {
-    const cur = by.get(u.displayName) || { displayName: u.displayName, ms: 0, words: 0 };
+    const { userId, name } = identify(u);
+    const cur = by.get(name) || { userId, displayName: name, ms: 0, words: 0 };
     cur.ms += Math.max(0, u.endMs - u.startMs);
     cur.words += u.text.trim() ? u.text.trim().split(/\s+/).length : 0;
-    by.set(u.displayName, cur);
+    by.set(name, cur);
   }
   const stats = [...by.values()];
   const totalMs = stats.reduce((s, x) => s + x.ms, 0) || 1;

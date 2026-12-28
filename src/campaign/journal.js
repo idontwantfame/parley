@@ -8,6 +8,7 @@ import { getSummarizer } from '../adapters/summarizer/index.js';
 import { resolveSummaryLanguage, summaryLanguageInstruction } from '../adapters/summarizer/languages.js';
 import { describeSummarizerError } from '../adapters/summarizer/errors.js';
 import { getGuildConfig } from '../store/config.js';
+import { distinctNames } from '../store/people.js';
 import { buildTranscript } from '../pipeline/summarize.js';
 
 export const JOURNAL_SECTIONS = [
@@ -23,7 +24,7 @@ export const JOURNAL_SECTIONS = [
 export const EMPTY_JOURNAL = JOURNAL_SECTIONS.map((s) => `## ${s}\n- (nothing yet)`).join('\n\n');
 
 export function buildJournalUpdatePrompt({
-  campaignName, journal, transcript, sessionNumber, date, attendees = [], tldr, summaryLanguage, sessionNotesOnly = false,
+  campaignName, journal, transcript, sessionNumber, date, attendees = [], tldr, summaryLanguage, sessionNotesOnly = false, condenseTo = null,
 }) {
   const sections = JOURNAL_SECTIONS.map((s) => `## ${s}`).join('\n');
   return `You keep the campaign journal for a tabletop role-playing campaign called "${campaignName}". Below are the CURRENT JOURNAL and the ${sessionNotesOnly ? 'STRUCTURED NOTES' : 'TRANSCRIPT'} of session ${sessionNumber}${date ? ` (${date.slice(0, 10)})` : ''}.
@@ -41,7 +42,8 @@ Rules:
 - Out-of-character table talk (rules lookups, snacks, scheduling, jokes) does not belong in the journal.
 - Speech-to-text garbles fantasy names. When a name in the transcript is clearly an entity already in the journal, use the journal's spelling.
 - Preserve uncertainty. Keep disputed or unclear details under Open Mysteries and leave an attribution unknown when several people share one microphone. Never promote a guess from the session notes to a confirmed fact.
-- Do not add a session-by-session log; that is kept separately.
+- Do not add a session-by-session log; that is kept separately.${condenseTo ? `
+- The journal has almost reached its size limit. Condense it to about ${condenseTo} characters: give finished quests, minor NPCs and places the party has left behind one short line each. Keep every section and every fact that can still matter.` : ''}
 - Output only the journal Markdown: no preamble, no closing remarks, no code fences.${summaryLanguageInstruction(summaryLanguage).replace('summary', 'journal')}
 ${tldr ? `\nThis session's summary, for orientation: ${tldr}\n` : ''}
 <current_journal>
@@ -63,7 +65,12 @@ export function cleanJournal(raw = '') {
   return text.trim();
 }
 
-const JOURNAL_MAX_CHARS = 8500; // longest journal an automatic update will rewrite
+// Longest journal an automatic update will rewrite: the model has to read and
+// write all of it. Ollama's context window is much smaller than the others'.
+const JOURNAL_MAX_CHARS = 24_000;
+const JOURNAL_MAX_CHARS_OLLAMA = 8500;
+const CONDENSE_FROM = 0.8; // of the limit: from here on, updates also shorten the journal
+const CONDENSE_TO = 0.7;
 const CONTEXT_JOURNAL_CHARS = 3500; // journal background given to the summarizer
 const SESSION_MATERIAL_CHARS = 6500; // transcript sent as-is up to this size
 const SESSION_NOTES_CHARS = 5600; // structured-notes budget for longer sessions
@@ -160,8 +167,8 @@ function clipMiddle(text, budget) {
   return `${head.slice(0, head.lastIndexOf('\n') + 1 || head.length).trimEnd()}${marker}${tail.slice(tail.indexOf('\n') + 1)}`;
 }
 
-function boundedSessionMaterial(utterances, notes) {
-  const transcript = buildTranscript(toPipelineUtterances(utterances));
+function boundedSessionMaterial(utterances, notes, attendees) {
+  const transcript = buildTranscript(toPipelineUtterances(utterances), attendees);
   if (transcript.length <= SESSION_MATERIAL_CHARS) return { transcript };
   const topics = notes?.topics ?? [];
   // No structured notes to condense (e.g. a schema-less model returned none):
@@ -174,9 +181,13 @@ function boundedSessionMaterial(utterances, notes) {
   };
 }
 
-function checkJournalSize(journal) {
-  if (!(journal?.length > JOURNAL_MAX_CHARS)) return;
-  throw new Error(`The journal is too long for an automatic update (${journal.length} characters; the limit is ${JOURNAL_MAX_CHARS}). Shorten it on the Campaigns page, e.g. by condensing finished quests and minor NPCs, then click Update journal.`);
+function journalLimit({ summarizerProvider, summarizerFallbackProvider }) {
+  return [summarizerProvider, summarizerFallbackProvider].includes('ollama') ? JOURNAL_MAX_CHARS_OLLAMA : JOURNAL_MAX_CHARS;
+}
+
+function checkJournalSize(journal, limit) {
+  if (!(journal?.length > limit)) return;
+  throw new Error(`The journal is too long for an automatic update (${journal.length} characters; the limit is ${limit}). Shorten it on the Campaigns page, e.g. by condensing finished quests and minor NPCs, then click Update journal.`);
 }
 
 function journalErrorReason(err, cfg) {
@@ -199,16 +210,19 @@ function foldTarget(db, meetingId, draft) {
 async function foldIntoJournal(db, { meeting, campaign, utterances }, { cfg, summarizer, draft, sessions }) {
   const session = (sessions ?? db.listCampaignSessions(campaign.id)).find((s) => s.id === meeting.id);
   const previous = draft ? draft.journal : campaign.journal;
-  checkJournalSize(previous);
+  const limit = journalLimit(cfg);
+  checkJournalSize(previous, limit);
+  const attendees = db.listAttendees(meeting.id);
   const prompt = buildJournalUpdatePrompt({
     campaignName: campaign.name,
     journal: previous,
-    ...boundedSessionMaterial(utterances, session?.notes),
+    ...boundedSessionMaterial(utterances, session?.notes, attendees),
     sessionNumber: session?.number ?? '?',
     date: meeting.started_at,
-    attendees: db.listAttendees(meeting.id).map((a) => a.display_name),
+    attendees: distinctNames(attendees),
     tldr: session?.notes?.tldr,
     summaryLanguage: resolveSummaryLanguage(cfg),
+    condenseTo: previous?.length > limit * CONDENSE_FROM ? Math.round(limit * CONDENSE_TO) : null,
   });
   const next = cleanJournal(await summarizer.ask(prompt));
   checkJournalUpdate(previous, next);
@@ -235,14 +249,13 @@ export function foldMeetingIntoJournal(db, meetingId, { cfg, summarizer, env } =
   const meeting = db.getMeeting(meetingId);
   if (!meeting?.campaign_id) return Promise.resolve({ skipped: 'not in a campaign' });
   const c = cfg || getGuildConfig(db, meeting.guild_id);
-  const s = summarizer || getSummarizer(c, env);
   return withCampaignLock(meeting.campaign_id, async () => {
     const target = foldTarget(db, meetingId, null);
     if (target.skipped) return target;
     const campaignId = target.campaign.id;
     db.setJournalStatus(campaignId, 'updating');
     try {
-      const result = await foldIntoJournal(db, target, { cfg: c, summarizer: s });
+      const result = await foldIntoJournal(db, target, { cfg: c, summarizer: summarizer || getSummarizer(c, env) });
       db.setJournalStatus(campaignId, 'idle');
       return result;
     } catch (err) {
@@ -302,14 +315,13 @@ export function catchUpJournal(db, campaignId, { rebuild = false, cfg, summarize
   const campaign = db.getCampaign(campaignId);
   if (!campaign) return Promise.reject(new Error('campaign not found'));
   const c = cfg || getGuildConfig(db, campaign.guild_id);
-  const s = summarizer || getSummarizer(c, env);
   db.setJournalStatus(campaignId, 'updating');
   return withCampaignLock(campaignId, async () => {
     // An automatic fold queued ahead of this one may have reset the status.
     db.setJournalStatus(campaignId, 'updating');
     let result;
     try {
-      result = await foldPending(db, campaignId, { rebuild, cfg: c, summarizer: s });
+      result = await foldPending(db, campaignId, { rebuild, cfg: c, summarizer: summarizer || getSummarizer(c, env) });
     } catch (err) {
       db.setJournalStatus(campaignId, 'error', journalErrorReason(err, c));
       throw err;
