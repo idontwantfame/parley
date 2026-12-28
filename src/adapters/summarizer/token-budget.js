@@ -4,6 +4,7 @@
 const TOKENS_PER_ASCII = 0.4;       // English needs about 0.25
 const TOKENS_PER_LETTER = 0.6;      // accented Latin, Greek, Cyrillic, Hebrew
 const TOKENS_PER_OTHER = 1;         // Chinese, Japanese, Korean, Arabic, emoji…
+const SHORT_TAIL = 1 / 3;           // of the part before it
 
 function tokensOf(code) {
   if (code < 0x80) return TOKENS_PER_ASCII;
@@ -27,17 +28,36 @@ function reach(text, start, { maxChars, maxTokens }) {
   return limit;
 }
 
+// The end of a part that starts at `start` and may reach `limit`: a line end in
+// its second half, else `limit`, never between the halves of one character.
+function cutAt(text, start, limit) {
+  const newline = text.lastIndexOf('\n', limit - 1);
+  const end = limit < text.length && newline > start + (limit - start) / 2 ? newline + 1 : limit;
+  const cutsPair = /^[\uD800-\uDBFF]$/.test(text[end - 1]) && end < text.length;
+  if (!cutsPair) return end;
+  return end - 1 > start ? end - 1 : end + 1;
+}
+
+// A last part of a few lines tells a model too little: it fills the notes with
+// something else it was given. It is shared evenly with the part before it.
+function shareShortTail(parts, limits) {
+  if (parts.length < 2) return parts;
+  const [before, last] = parts.slice(-2);
+  if (last.length >= before.length * SHORT_TAIL) return parts;
+  const text = before + last;
+  const end = cutAt(text, 0, Math.ceil(text.length / 2));
+  const halves = [text.slice(0, end), text.slice(end)];
+  const fits = halves.every((half) => reach(half, 0, limits) === half.length);
+  return fits ? [...parts.slice(0, -2), ...halves] : parts;
+}
+
 /** `text` in consecutive parts within both limits, cut at line ends where possible. */
 export function splitText(text, limits) {
   const parts = [];
   for (let start = 0; start < text.length;) {
-    const limit = reach(text, start, limits);
-    const newline = text.lastIndexOf('\n', limit - 1);
-    let end = limit < text.length && newline > start + (limit - start) / 2 ? newline + 1 : limit;
-    const cutsPair = /^[\uD800-\uDBFF]$/.test(text[end - 1]) && end < text.length;
-    if (cutsPair) end += end - 1 > start ? -1 : 1;
+    const end = cutAt(text, start, reach(text, start, limits));
     parts.push(text.slice(start, end));
     start = end;
   }
-  return parts;
+  return shareShortTail(parts, limits);
 }
