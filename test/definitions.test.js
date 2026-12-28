@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { commandsJSON } from '../src/commands/definitions.js';
 
 test('exports the v2 commands as JSON', () => {
@@ -60,4 +61,14 @@ test('summary_language option offers match', () => {
   const values = sl.choices.map((c) => c.value);
   assert.ok(values.includes('match'));
   assert.ok(values.includes('en'));
+});
+
+test('every command is in the documentation', () => {
+  const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+  const table = read('README.md').split('\n').filter((line) => line.startsWith('| `/')).join('\n');
+  const guide = read('CLAUDE.md').split('\n').find((line) => line.startsWith('Slash commands:'));
+  for (const { name } of commandsJSON()) {
+    assert.match(table, new RegExp(`\`/${name}\\b`), `/${name} in README.md`);
+    assert.match(guide, new RegExp(`/${name}\\b`), `/${name} in CLAUDE.md`);
+  }
 });

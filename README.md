@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/node-%3E%3D22.5-339933?logo=node.js&logoColor=white" alt="Node >= 22.5" />
+  <img src="https://img.shields.io/badge/node-%3E%3D22.20-339933?logo=node.js&logoColor=white" alt="Node >= 22.20" />
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/license-ISC-5865F2" alt="License: ISC" />
   <img src="https://img.shields.io/badge/PRs-welcome-23A559" alt="PRs welcome" />
@@ -173,9 +173,38 @@ flowchart LR
   YOU[you] -->|127.0.0.1:3000| BOT
 ```
 
-> **Updating:** `git pull && docker compose pull && docker compose up -d`. The volume keeps meetings and settings.
+> **Updating:** [back up the database](#backup-and-restore), then `git pull && docker compose pull && docker compose up -d`. The volume keeps meetings and settings.
 
-The **Publish container images** workflow pushes both images to GitHub Container Registry with `latest` and `sha-<commit>` tags. Set `PARLEY_BOT_IMAGE` and `PARLEY_SIDECAR_IMAGE` to use specific tags or local builds.
+The **Publish container images** workflow pushes both images to GitHub Container Registry with `latest` and `sha-<commit>` tags, for 64-bit x86 (`amd64`) and ARM (`arm64`). `latest` changes with every commit to `master`. For an installation others rely on, set `PARLEY_BOT_IMAGE` and `PARLEY_SIDECAR_IMAGE` in `.env` to the `sha-` tags of one commit, and change both together when you update. The same settings also select local builds.
+
+`docker compose ps` shows whether both services are healthy. The bot is *unhealthy* when its dashboard doesn't answer, the database can't be read or the data folder isn't writable; `docker compose logs bot` has the reason.
+
+### Backup and restore
+
+The database `meetings.db` holds the meetings, transcripts, notes, users and settings. Make a copy regularly and **before every update**, because a new version may change the database when it starts. This works while Parley is running:
+
+```bash
+docker compose exec bot node scripts/backup-db.mjs   # writes /data/backups/meetings-<date>-<time>.db
+docker compose cp bot:/data/backups/. ./backups      # copy all backups out of the volume
+```
+
+Without Docker, run `node scripts/backup-db.mjs [file]`; the default folder is `backups/` in `DATA_DIR`. Don't copy `meetings.db` by hand while Parley runs: the latest changes may still be in `meetings.db-wal`. In an image without the script (the first update to a version that has it), use:
+
+```bash
+docker compose exec bot node -e "new (require('node:sqlite').DatabaseSync)('/data/meetings.db').exec(\"VACUUM INTO '/data/before-update.db'\")"
+docker compose cp bot:/data/before-update.db .
+```
+
+To restore a copy, stop the bot, replace the database **and delete its two side files**, then start again:
+
+```bash
+docker compose stop bot
+docker compose run --rm --no-deps -T bot sh -c \
+  'rm -f /data/meetings.db-wal /data/meetings.db-shm && cat > /data/meetings.db' < backups/meetings-<date>-<time>.db
+docker compose up -d
+```
+
+Without Docker: stop Parley, delete `meetings.db-wal` and `meetings.db-shm` in `DATA_DIR`, copy the file over `meetings.db`, and start Parley. A copy holds complete transcripts and password hashes, so keep it private. It does not include recordings (`audio/`), exported files (`exports/`) or keys saved from the dashboard (`.env`); all of them are in `DATA_DIR`, which is `/data` in Docker.
 
 ## 🌍 Where to host it
 
@@ -184,7 +213,7 @@ Parley's bot connects **out** to Discord over a websocket, so it needs **no publ
 | Option | Good for | Notes |
 |--------|----------|-------|
 | **Mini PC / NUC / old laptop** | Most people | Cheapest long-term. Leave it on, `docker compose up -d`, done. |
-| **Raspberry Pi 4/5 (4 GB+)** | Low-power home use | Works great with the `tiny`–`small` whisper models; larger models are slow on a Pi. |
+| **Raspberry Pi 4/5 (4 GB+)** | Low-power home use | Needs a 64-bit system. Works great with the `tiny`–`small` whisper models; larger models are slow on a Pi. |
 | **Home server / NAS** (Synology, Unraid, Proxmox) | Already-on hardware | Run the Compose stack as a normal container app. |
 | **A small VPS** (Hetzner, Fly, DigitalOcean, etc.) | No always-on box at home | A 2 vCPU / 4 GB instance handles `small`/`medium` fine. Pick one near your Discord voice region. |
 
@@ -199,7 +228,7 @@ Parley's bot connects **out** to Discord over a websocket, so it needs **no publ
 
 ## 📦 Prerequisites
 
-- **Node.js >= 22.5** — uses the built-in `node:sqlite` module (no native database build).
+- **Node.js >= 22.20** — uses the built-in `node:sqlite` module (no native database build); older versions lack its full-text search or fail on some queries.
 - **Python 3.10+** — for the speech-to-text sidecar.
 - A **Discord application + bot token** ([Discord Developer Portal](https://discord.com/developers/applications)).
 - An **API key for at least one summarizer** — Gemini is the default and has a free tier; or run Ollama locally for zero cloud dependency.
@@ -212,7 +241,7 @@ Parley's bot connects **out** to Discord over a websocket, so it needs **no publ
 ### 1. Clone and install Node dependencies
 
 ```bash
-git clone https://github.com/SakethKanchi/parley.git
+git clone https://github.com/idontwantfame/parley.git
 cd parley
 npm install
 ```
@@ -259,7 +288,7 @@ DATA_DIR=
 
 ### 4. Invite the bot
 
-In the Developer Portal → **OAuth2 → URL Generator**, select scopes `bot` and `applications.commands`. Under **Bot Permissions** select: Connect, Speak, Use Voice Activity, Send Messages, Create Public Threads, Embed Links. Open the generated URL to invite the bot.
+In the Developer Portal → **OAuth2 → URL Generator**, select scopes `bot` and `applications.commands`. Under **Bot Permissions** select: Connect, Speak, Use Voice Activity, Send Messages, Create Public Threads, Embed Links, Change Nickname (for the `[REC]` sign while recording). Open the generated URL to invite the bot.
 
 > **No privileged intents required.** The bot runs on the standard `Guilds` and `GuildVoiceStates` intents only — you do **not** need to enable Server Members or Message Content.
 
@@ -308,7 +337,8 @@ pm2 save
 | `/join` | Join your current voice channel and start recording |
 | `/leave` | Stop recording, post notes, and leave |
 | `/status` | Check if the bot is recording, plus recent meetings |
-| `/summary [meeting]` | Post the notes for a meeting (default: most recent) |
+| `/summary [meeting]` | Show you the notes for a meeting (default: most recent) |
+| `/post [meeting]` | Post the notes of a meeting in the current channel, for everyone |
 | `/history` | List recent meetings with status |
 | `/raw [meeting]` | Dump raw meeting data: metadata, attendees, utterances, summary |
 | `/search <keyword>` | Full-text search across all meeting transcripts |
@@ -318,6 +348,8 @@ pm2 save
 | `/campaign create\|link\|list` | Create campaigns and link voice channels to them (admin only) |
 | `/setup` | Configure the bot for this server (admin only) |
 
+Each person can ask 5 questions per minute (`/ask`, `/recap` and the dashboard's question boxes), one at a time, because every question is a request to your summarizer.
+
 **Auto join/leave:** the bot joins automatically when a voice channel reaches its minimum number of people (default: two). Change it with `/setup autojoin_min_people:3` or in **Settings → Behavior**. Use `/setup autojoin` to toggle automatic recording. The bot leaves when one or zero people remain, or when the channel empties if you set the minimum to one and enable auto-join.
 
 Use **Settings → Behavior → Auto-join channels** to limit automatic recording to selected voice channels. Existing servers start with **All voice channels**. An empty selection under **Only selected voice channels** disables automatic starts. Manual `/join` remains available.
@@ -325,6 +357,8 @@ Use **Settings → Behavior → Auto-join channels** to limit automatic recordin
 Use **Settings → Transcription vocabulary** to import a UTF-8 text or Markdown file with one literal term per line. The shared list helps new transcriptions and retries recognize recurring names and terms.
 
 Enable **Settings → Behavior → Keep recordings** for future meetings. Parley transcribes the original audio, then archives retained recordings as 48 kbps mono MP3s. Download the recording from a completed meeting’s action menu, or play it right on the meeting page: transcript lines are sentence-sized, and clicking one jumps the recording to that moment (the line being played is highlighted). Older meetings keep one line per speaking turn. A sidecar from before this change still works; it just splits lines by pauses and punctuation instead of the engine's own segments. Recordings expire after 30 days by default. Set `AUDIO_RETENTION_DAYS` to configure that period.
+
+The audio of a meeting that failed, or that waits for speaker names, is kept for 30 days from then on so that you can retry it; the meeting page shows the date. Set `FAILED_AUDIO_RETENTION_DAYS` to change this (`0` keeps it). A kept recording stays at least as long as `AUDIO_RETENTION_DAYS` says.
 
 **Live** shows processed audio tracks, an estimate when there is enough data, and the current summarization stage. The meeting action menu can also delete a retained recording while keeping the transcript and notes.
 
@@ -338,7 +372,9 @@ Edit speaker labels in **Settings → Speaker display names**. Overrides apply b
 
 ## 🎛️ Configuration
 
-In **Settings → Summarizer**, the **Summary prompt** instructs the model to extract structured JSON notes from the transcript. For long Ollama summaries, the **Overview prompt** controls the final recap from the chunk overviews. Ask for plain text in that field. The prompts are saved per server, and **Restore default** restores the built-in wording.
+In **Settings → Summarizer**, the **Summary prompt** instructs the model to extract structured JSON notes from the transcript. For long Ollama summaries, the **Overview prompt** controls the final recap from the chunk overviews. Ask for plain text in that field. The prompts are saved per server, and **Restore default** restores the built-in wording. Ollama's context window is small: with it, a summary prompt can have about 13,000 characters (5,000 in Chinese or Japanese), and shorter prompts leave more room for the transcript.
+
+Small local models sometimes slip into another language in a long session. With Ollama, Parley repeats the **Summary language** at the end of every request and has parts of the notes translated that come back in another alphabet (Russian instead of Polish, for example). A wrong language in the same alphabet is not noticed. Avoid examples in other languages in your own prompt.
 
 With Ollama, **Let the model think first** (admins only, off by default) lets a model that can reason before answering — such as Qwen 3.5 or gpt-oss — do so. The reasoning is never shown, and in testing it made the same summary several times slower (16 s off, 68 s on), so leave it off unless your model writes noticeably better notes with it. When it is on, Parley gives the model room for about 4,000 tokens of reasoning on top of the notes.
 
@@ -381,9 +417,9 @@ All providers return the same structured-notes shape, so output is consistent re
 Speech-to-text is pluggable per server. The default needs no API key; the cloud options need no Python sidecar.
 
 - **sidecar** *(default)* — local [faster-whisper](https://github.com/SYSTRAN/faster-whisper) running in its own container. Fully offline and free. Transcription runs on your **NVIDIA GPU automatically** when available (falls back to CPU; override with `STT_DEVICE=cpu|cuda` and `STT_COMPUTE`), and uses **batched inference** for 1.7–2.6x throughput (`STT_BATCH_SIZE` tunes the batch, `0` disables). Pick a model size from `tiny` to `large-v3-turbo`.
-- **openai** — OpenAI or any OpenAI-compatible `/audio/transcriptions` endpoint. Models: `whisper-1` (default), `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`. OpenAI retires all but `gpt-transcribe` on 26 February 2027, so switch to it before then. Set `OPENAI_API_KEY` (and `OPENAI_BASE_URL`). Lets you skip running the sidecar entirely.
+- **openai** — OpenAI or any OpenAI-compatible `/audio/transcriptions` endpoint. Models: `whisper-1` (default), `gpt-transcribe`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`. OpenAI retires all but `gpt-transcribe` on 26 February 2027, so switch to it before then. Set `OPENAI_API_KEY` (and `OPENAI_BASE_URL`). Lets you skip running the sidecar entirely. Speaking turns over 20 MB (about 11 minutes without a pause) are sent in parts.
 
-**Sidecar access key.** The sidecar has no login of its own. If it's reachable by other devices — e.g. it runs on another PC on your network — set the same `STT_API_KEY` for Parley and the sidecar (in the project `.env`, which Docker Compose passes to both). The sidecar then refuses requests without it; Parley's **Settings → Transcription** shows whether a key is set. A key saved from the dashboard only reaches Parley, so set it on the sidecar's environment too. The sidecar also answers *busy* when its queue is full (`STT_MAX_QUEUE`, default 8 waiting requests); Parley waits and retries instead of failing.
+**Sidecar access key.** The sidecar has no login of its own. If it's reachable by other devices — e.g. it runs on another PC on your network — set the same `STT_API_KEY` for Parley and the sidecar (in the project `.env`, which Docker Compose passes to both). All sidecar settings listed in `.env.example` reach the sidecar this way; run `docker compose up -d` after changing one. The sidecar then refuses requests without it; Parley's **Settings → Transcription** shows whether a key is set. A key saved from the dashboard only reaches Parley, so set it on the sidecar's environment too. The sidecar also answers *busy* when its queue is full (`STT_MAX_QUEUE`, default 8 waiting requests) or no place was free for a minute (`STT_QUEUE_WAIT_SECONDS`); Parley waits and retries instead of failing.
 
 Every backend returns the same `{ text, words }` shape, so per-speaker attribution and talk-time stats work the same way regardless of provider. The sidecar and `whisper-1` return timestamps, giving sentence-level transcript lines; the GPT transcription models return text only, so each speaking turn becomes one line spanning its recorded length. Switch in **Settings → Transcription** or with `/setup stt_provider:…`.
 
@@ -399,20 +435,28 @@ One-time setup for speaker detection (about two minutes):
 
 1. Create a free [Hugging Face](https://huggingface.co) account and accept the terms on [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1) — the model WhisperX uses. That single page is enough.
 2. Create a **read** token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens).
-3. Run the **full** sidecar image with the token, keeping `/models` on a volume:
+3. Run the **full** sidecar image with the token. With Docker Compose, add both to `.env` and run `docker compose up -d` (for a GPU, also uncomment the `deploy` block in `docker-compose.yml`):
+   ```env
+   HF_TOKEN=hf_...
+   PARLEY_SIDECAR_IMAGE=ghcr.io/idontwantfame/parley-sidecar:latest-full
+   ```
+   Without Compose, keep `/models` on a volume, and the port on this computer:
    ```bash
-   docker run -d --gpus all -p 8000:8000 -e HF_TOKEN=hf_... -v whisper-models:/models \
+   docker run -d --gpus all -p 127.0.0.1:8000:8000 -e HF_TOKEN=hf_... -v whisper-models:/models \
      ghcr.io/idontwantfame/parley-sidecar:latest-full
    ```
-   or build it yourself: `docker build -f stt_sidecar/Dockerfile --build-arg WITH_DIARIZATION=1 -t parley-sidecar:full .` (amd64; several GB, because it includes PyTorch). The regular image stays small and simply reports speaker detection as off.
+   If Parley runs on another computer, publish the port with a sidecar access key instead (see *Supported transcription* above): `-p 8000:8000 -e STT_API_KEY=...`. Without a key, anyone who reaches the port can use the sidecar.
+
+   You can also build the image yourself: `docker build -f stt_sidecar/Dockerfile --build-arg WITH_DIARIZATION=1 -t parley-sidecar:full .` (amd64; several GB, because it includes PyTorch). The regular image stays small and simply reports speaker detection as off.
 
 **Fully local.** Hugging Face is only contacted to download the models once; they're cached in the `/models` volume (alignment models download per language on first use and need no token). After the first import you can set `HF_HUB_OFFLINE=1` on the sidecar: from then on it makes no network calls and the token isn't needed. Audio never leaves the machine running the sidecar — pair it with the Ollama summarizer and nothing leaves your network.
 
-Imports are processed one at a time (others show *Waiting for another import to finish…*), so a long import never starves live meetings' transcription. Limits: `IMPORT_MAX_BYTES` (default 2 GiB) caps the upload and `IMPORT_STT_TIMEOUT_MS` (default 3 hours) bounds transcription; on the sidecar, `STT_MAX_UPLOAD_BYTES` (default 2 GiB) caps any upload and `STT_MAX_DIARIZE_SECONDS` (default 6 hours) caps recordings sent for speaker detection — raise it if you import longer ones. ffmpeg must be installed where the bot runs (the Docker image has it). Behind a reverse proxy, raise its request body size and timeout to match. Imported audio follows `AUDIO_RETENTION_DAYS` like other kept recordings.
+Imports are processed one at a time (others show *Waiting for another import to finish…*), so a long import never starves live meetings' transcription. Three more can wait; further ones are refused, as are uploads that would leave less than 500 MB of free disk space. Limits: `IMPORT_MAX_BYTES` (default 2 GiB) caps the upload and `IMPORT_STT_TIMEOUT_MS` (default 3 hours) bounds transcription; on the sidecar, `STT_MAX_UPLOAD_BYTES` (default 2 GiB) caps any upload, `STT_MAX_AUDIO_SECONDS` (default 12 hours) the length of any recording (it takes about 0.75 GB of memory per hour, so set about `14400` on a 4 GB host), and `STT_MAX_DIARIZE_SECONDS` (default 6 hours) caps recordings sent for speaker detection — raise it if you import longer ones. ffmpeg must be installed where the bot runs (the Docker image has it). Behind a reverse proxy, raise its request body size and timeout to match. Imported audio follows `AUDIO_RETENTION_DAYS` like other kept recordings.
 
 ## 🔒 Privacy & consent
 
-- By default the bot shows `[REC]` in its nickname whenever a recording is active, so every member can see it.
+- By default the bot shows `[REC]` in its nickname whenever a recording is active, so every member can see it. If the bot may not change its name, it says so once per meeting in the voice channel's chat (or the notes channel).
+- **Every member of a Discord server can read all its meetings.** `/summary`, `/raw`, `/search`, `/history`, `/ask`, `/recap` and `/journal` don't check who could enter the recorded voice channel. Don't record private channels in a server whose members must not read them, or hide these commands from them in **Server Settings → Integrations**.
 - With the default local sidecar, audio is transcribed **on the machine running the bot** — no audio leaves your network, and with Ollama as the summarizer nothing does at all. If you choose a **cloud** transcription provider (OpenAI), meeting audio is sent to that provider for transcription; only the final transcript text is sent to your chosen summarizer.
 - Recording people's voices is subject to consent laws that vary by jurisdiction (some require all-party consent). **You are responsible for obtaining consent from all participants.**
 
@@ -512,10 +556,10 @@ node scripts/export-meeting.mjs 42
 docker compose exec bot node scripts/export-meeting.mjs 42
 ```
 
-These files are independent archival snapshots: deleting/merging a meeting or
-editing action items in the dashboard does not delete/update existing archives.
-Re-export the retained meeting after edits if needed, and manage archive
-retention separately. Existing meetings are not exported retroactively; use the
+Deleting a meeting also deletes its files in this folder, and so does
+`MEETING_RETENTION_DAYS`. A merge deletes the files of the merged meetings and
+writes the remaining one again. Editing action items or names does not change the
+files; export the meeting again if you need that. Existing meetings are not exported retroactively; use the
 same command for any past meeting. Archives contain the full conversation;
 include them in your backup and access policy.
 
@@ -557,20 +601,21 @@ The dashboard can let people sign in with your identity provider over OpenID Con
 - **Admin group** (optional, e.g. `parley-admins`): its members become admins and others lose admin rights, re-checked at every sign-in — the last remaining admin is never demoted automatically. Leave it empty to manage admins by hand on the Account page.
 - Authentik's default `profile` scope puts a `groups` claim (group names) in the token; other providers may need a groups scope or claim mapping (**Scopes** and **Groups claim** settings).
 
-**Password sign-in** stays on by default. You can switch it off only from an SSO-linked admin account, and it actually turns off only after an admin has signed in with single sign-on using the current settings; changing the provider, URLs or group settings puts it back on until someone confirms them again. So a typo can't lock everyone out. Switching it off ends existing password sessions (except yours). If your provider goes down later, set `PASSWORD_LOGIN=true` in `.env` and restart Parley to get password sign-in back. Signing out of Parley doesn't sign you out of your provider.
+**Password sign-in** stays on by default. You can switch it off only from an SSO-linked admin account, and it actually turns off only after an admin has signed in with single sign-on using the current settings; changing the provider, URLs or group settings puts it back on until someone confirms them again. So a typo can't lock everyone out. Switching it off ends existing password sessions (except yours). If your provider goes down later, set `PASSWORD_LOGIN=true` in `.env` and restart Parley to get password sign-in back; while it is set there, the dashboard can't switch password sign-in off. A single sign-on session lasts 24 hours, so a person removed at the provider loses access within a day, and changing the provider, its URLs or the groups ends all of these sessions at once. Signing out of Parley doesn't sign you out of your provider.
 
-Behind a reverse proxy or Docker's port mapping, set `TRUSTED_PROXY` (see `docker-compose.yml`) so Parley sees each visitor's real address — otherwise everyone shares one sign-in rate limit (20 sign-in starts per 10 minutes per address).
+Behind a reverse proxy or Docker's port mapping, set `TRUSTED_PROXY` (see `docker-compose.yml`) so Parley sees each visitor's real address — otherwise everyone shares the limits per address: 30 wrong passwords in 15 minutes and 20 single sign-on starts in 10 minutes. After that, nobody at that address can sign in until the time is over.
 
 An `http://` issuer is accepted for providers on your LAN, but use HTTPS whenever the provider is reachable from outside: tokens and the client secret travel over that connection.
 
 ## 🛠️ Development
 
 ```bash
-npm test                                                        # all Node unit tests (node --test)
-node --test test/<name>.test.js                                 # a single test file
-cd stt_sidecar && .venv/bin/python -m pytest test_server.py -q  # sidecar tests
+npm test                                                        # all Node unit tests
+node --import ./test/setup.mjs --test test/<name>.test.js       # a single test file (setup.mjs keeps tests away from your .env and data)
+cd web && npm test                                              # dashboard tests (first: npm ci)
+cd stt_sidecar && .venv/bin/python -m pytest -q                 # sidecar tests (first: .venv/bin/pip install -r requirements-dev.txt)
 npm run make:art                                                # regenerate the README brand art (assets/)
-node scripts/seed-demo-db.mjs                                   # build a demo DB (fictional data) for screenshots
+node scripts/seed-demo-db.mjs [--force]                         # build a demo DB (fictional data) for screenshots
 ```
 
 > **README screenshots** live in `assets/screenshots/` and are captured against the demo DB, not real meetings: `node scripts/seed-demo-db.mjs` seeds `demo/meetings.db`, then `node scripts/web-demo.mjs` serves it (with `web/vite.demo.config.js` for the UI) so you can screenshot the dashboard with clean data.
@@ -599,7 +644,7 @@ test/                        # node --test suites
 docs/superpowers/            # design spec + implementation plan
 ```
 
-**Tech stack:** Node 22.5+ (ESM, `node:sqlite`, native `fetch`, `node --test`), [discord.js](https://discord.js.org) v14, `@discordjs/voice`, `prism-media`, `@google/generative-ai`; Python + FastAPI + [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (CUDA when available).
+**Tech stack:** Node 22.20+ (ESM, `node:sqlite`, native `fetch`, `node --test`), [discord.js](https://discord.js.org) v14, `@discordjs/voice`, `prism-media`, `@google/generative-ai`; Python + FastAPI + [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (CUDA when available).
 
 The marketing site lives in a separate repo, [`parley-landing`](https://github.com/SakethKanchi/parley-landing) (Astro + Tailwind + GSAP).
 
