@@ -5,6 +5,41 @@
 // (user_id, display_name) pairs, so a name resolves against them; a name no
 // attendee claims stays as plain text (userId null) for a human to reassign.
 
+// Voices that speaker detection told apart (imports, shared microphones). They
+// belong to one meeting, and people name them by hand.
+const DETECTED_VOICE = /^(?:import|shared)-/;
+
+/**
+ * Who is who among `people` ([{ userId, displayName }]). Accounts that share a
+ * display name are numbered ("Alex (1)", "Alex (2)"), in the order of their ids
+ * so that every list of the same people gives the same numbers. Detected voices
+ * with one name are one person: the account of that name if there is exactly one.
+ * Returns identify(person) → { userId, name }; userId is null for a voice
+ * without an account.
+ */
+export function speakerIdentities(people) {
+  const accounts = new Map(); // display name -> account ids
+  for (const { userId, displayName } of people) {
+    if (!userId || DETECTED_VOICE.test(userId)) continue;
+    accounts.set(displayName, new Set([...(accounts.get(displayName) ?? []), userId]));
+  }
+  return ({ userId, displayName }) => {
+    const ids = [...(accounts.get(displayName) ?? [])].sort();
+    if (ids.length === 1) return { userId: ids[0], name: displayName };
+    const position = ids.indexOf(userId);
+    if (position === -1) return { userId: null, name: displayName };
+    return { userId, name: `${displayName} (${position + 1})` };
+  };
+}
+
+export const personOf = (attendee) => ({ userId: attendee.user_id, displayName: attendee.display_name });
+
+/** Attendee rows → the names the summarizer sees, numbered where they repeat. */
+export function distinctNames(attendees) {
+  const identify = speakerIdentities(attendees.map(personOf));
+  return [...new Set(attendees.map((a) => identify(personOf(a)).name))];
+}
+
 const SEPARATORS = /\s*(?:,|&|\/|;|\band\b)\s*/i;
 
 /** Split a raw assignee string into individual names. */
@@ -17,10 +52,11 @@ function norm(s) {
   return String(s).trim().replace(/^@/, '').replace(/\s+/g, ' ').toLowerCase();
 }
 
-// Attendees whose display name satisfies `pred`, collapsed to one per user.
+// Attendees whose name in the notes satisfies `pred`, collapsed to one per user.
 function uniqueUser(attendees, pred) {
+  const identify = speakerIdentities(attendees.map(personOf));
   const hits = new Map();
-  for (const a of attendees) if (pred(norm(a.display_name))) hits.set(a.user_id, a);
+  for (const a of attendees) if (pred(norm(identify(personOf(a)).name))) hits.set(a.user_id, a);
   return hits.size === 1 ? [...hits.values()][0] : null;
 }
 

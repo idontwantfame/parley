@@ -2,6 +2,8 @@
 // Read-only dashboard queries over the meetings db: the enriched meeting list,
 // list neighbours, campaign-less meetings and the stats page aggregates.
 // Mixed into the object returned by openDb (src/store/db.js).
+import { countPerDay } from './calendar-days.js';
+import { NOTES_TITLE } from './stored-notes.js';
 
 // Rows a meeting list shows: transcribed, or failed/stuck so a retry is offered.
 const LISTED_MEETING = `(EXISTS (SELECT 1 FROM utterances u WHERE u.meeting_id = m.id)
@@ -37,10 +39,10 @@ export function dashboardQueries(sql, { people }) {
 
   // Per-person talk-time and the overall total from one pass over the stored
   // talktime JSON (measured faster than SQLite json_each for these small
-  // arrays). Malformed rows are skipped. Talk-time rows carry display names
-  // only: each resolves through its own meeting's attendees, so a renamed
-  // member stays one person, shown under their current name. Imported and
-  // shared-mic voices have per-meeting ids, so they still group by name.
+  // arrays). Malformed rows are skipped. A row names its account; older rows
+  // carry display names only and resolve through their own meeting's attendees.
+  // Either way a renamed member stays one person, shown under their current
+  // name. Imported and shared-mic voices have no account and group by name.
   function talkTime(guildId) {
     const rows = sql.prepare(
       `SELECT s.meeting_id, s.talktime_json FROM summaries s JOIN meetings m ON m.id = s.meeting_id WHERE m.guild_id = ?`
@@ -56,7 +58,7 @@ export function dashboardQueries(sql, { people }) {
       const idByName = idsByMeeting.get(row.meeting_id) || new Map();
       for (const p of parsed) {
         const name = p?.displayName || 'Unknown';
-        const heardId = idByName.get(name);
+        const heardId = p?.userId ?? idByName.get(name);
         const userId = heardId && current.has(heardId) ? heardId : null;
         const key = userId ?? `name:${name}`;
         const cur = by.get(key) || { userId, displayName: current.get(userId) || name, ms: 0, words: 0, meetings: 0 };
@@ -110,7 +112,7 @@ export function dashboardQueries(sql, { people }) {
     meetingNeighbors(meeting) {
       const pick = (op, order) => {
         const row = sql.prepare(
-          `SELECT m.id, m.started_at, json_extract(s.notes_json, '$.title') AS title
+          `SELECT m.id, m.started_at, ${NOTES_TITLE} AS title
              FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
             WHERE m.guild_id = ? AND m.id ${op} ? AND ${LISTED_MEETING}
             ORDER BY m.id ${order} LIMIT 1`
@@ -175,38 +177,26 @@ export function dashboardQueries(sql, { people }) {
     },
 
     // Everything the stats page shows, parsing the talk-time JSON only once.
-    statsBundle(guildId, days = 30) {
+    statsBundle(guildId, days = 30, { timeZone } = {}) {
       const { totalMs, leaderboard } = talkTime(guildId);
       return {
         stats: queries.guildStats(guildId, { totalTalkMs: totalMs }),
         leaderboard,
-        timeline: queries.meetingsTimeline(guildId, days),
+        timeline: queries.meetingsTimeline(guildId, days, { timeZone }),
       };
     },
 
-    // Meetings-per-local-day for the timeline chart (last `days` days inclusive).
-    // Only rows inside the window (plus a day of timezone slack) are loaded;
-    // non-ISO values still reach the parser below, which skips them.
-    meetingsTimeline(guildId, days = 30) {
-      const since = new Date(Date.now() - (days + 1) * 86_400_000).toISOString().slice(0, 10);
-      const rows = sql.prepare(
+    // Meetings per day of `timeZone` (default: the server's) for the timeline
+    // chart, last `days` days inclusive. Only rows inside the window (plus a day
+    // of time zone slack) are loaded; non-ISO values are skipped below.
+    meetingsTimeline(guildId, days = 30, { timeZone, now = Date.now() } = {}) {
+      const since = new Date(now - (days + 1) * 86_400_000).toISOString().slice(0, 10);
+      const dates = sql.prepare(
         `SELECT started_at FROM meetings WHERE guild_id = ? AND started_at IS NOT NULL AND started_at >= ?`
-      ).all(guildId, since);
-      const counts = new Map();
-      for (const { started_at } of rows) {
-        const d = new Date(String(started_at).replace(' ', 'T'));
-        if (Number.isNaN(d.getTime())) continue;
-        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        counts.set(key, (counts.get(key) || 0) + 1);
-      }
-      const out = [];
-      const today = new Date();
-      for (let i = days - 1; i >= 0; i--) {
-        const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
-        const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        out.push({ date: key, count: counts.get(key) || 0 });
-      }
-      return out;
+      ).all(guildId, since)
+        .map(({ started_at }) => new Date(String(started_at).replace(' ', 'T')))
+        .filter((date) => !Number.isNaN(date.getTime()));
+      return countPerDay(dates, { days, timeZone, now });
     },
   };
   return queries;

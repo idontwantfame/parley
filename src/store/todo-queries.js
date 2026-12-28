@@ -3,13 +3,14 @@
 // links from the summarizer's assignee names to people (todo_assignees, see
 // people.js). Mixed into the object returned by openDb (src/store/db.js).
 import { resolveAssignees } from './people.js';
+import { NOTES_TITLE, parseNotesRow } from './stored-notes.js';
 
 // Upper bound for a guild's todo list (newest first), so one request can
 // never load an entire guild's history.
 const TODO_LIST_LIMIT = 1000;
 
 // Todo rows plus the title of the meeting they came from.
-const TODO_SELECT = `SELECT t.*, json_extract(s.notes_json, '$.title') AS meeting_title
+const TODO_SELECT = `SELECT t.*, ${NOTES_TITLE} AS meeting_title
   FROM todos t LEFT JOIN summaries s ON s.meeting_id = t.meeting_id`;
 
 const normTask = (s) => String(s ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -19,9 +20,8 @@ const assigneeKey = (a) => a.userId ?? `name:${a.name.toLowerCase()}`;
 // Migration: make todos editable and link assignees to people. Adds the
 // edit-tracking columns to older dbs (items already checked done count as
 // touched, so a re-summarize keeps them), then links every todo that has an
-// assignee string but no assignee rows yet. One transaction, and the linking
-// step only picks up unlinked todos, so an interrupted run finishes on the
-// next boot and a completed one is a no-op.
+// assignee string but no assignee rows yet. The caller holds the transaction
+// (migrations.js). Only unlinked todos are picked up, so a second run is a no-op.
 export function migrateEditableTodos(sql) {
   const cols = sql.prepare(`PRAGMA table_info(todos)`).all().map((c) => c.name);
   const unlinked = sql.prepare(
@@ -31,26 +31,19 @@ export function migrateEditableTodos(sql) {
   );
   const attendeesOf = sql.prepare(`SELECT user_id, display_name FROM attendees WHERE meeting_id = ?`);
   const insert = sql.prepare(`INSERT INTO todo_assignees (todo_id, user_id, display_name) VALUES (?, ?, ?)`);
-  sql.exec('BEGIN');
-  try {
-    if (!cols.includes('source_task')) {
-      sql.exec(`ALTER TABLE todos ADD COLUMN source_task TEXT`);
-      sql.exec(`UPDATE todos SET source_task = task`);
-    }
-    if (!cols.includes('touched')) {
-      sql.exec(`ALTER TABLE todos ADD COLUMN touched INTEGER NOT NULL DEFAULT 0`);
-      sql.exec(`UPDATE todos SET touched = 1 WHERE done = 1`);
-    }
-    if (!cols.includes('deleted_at')) sql.exec(`ALTER TABLE todos ADD COLUMN deleted_at TEXT`);
-    const cache = new Map();
-    for (const t of unlinked.all()) {
-      if (!cache.has(t.meeting_id)) cache.set(t.meeting_id, attendeesOf.all(t.meeting_id));
-      for (const a of resolveAssignees(t.assignee, cache.get(t.meeting_id))) insert.run(t.id, a.userId, a.displayName);
-    }
-    sql.exec('COMMIT');
-  } catch (e) {
-    try { sql.exec('ROLLBACK'); } catch { /* SQLite may have auto-rolled back */ }
-    throw e;
+  if (!cols.includes('source_task')) {
+    sql.exec(`ALTER TABLE todos ADD COLUMN source_task TEXT`);
+    sql.exec(`UPDATE todos SET source_task = task`);
+  }
+  if (!cols.includes('touched')) {
+    sql.exec(`ALTER TABLE todos ADD COLUMN touched INTEGER NOT NULL DEFAULT 0`);
+    sql.exec(`UPDATE todos SET touched = 1 WHERE done = 1`);
+  }
+  if (!cols.includes('deleted_at')) sql.exec(`ALTER TABLE todos ADD COLUMN deleted_at TEXT`);
+  const cache = new Map();
+  for (const t of unlinked.all()) {
+    if (!cache.has(t.meeting_id)) cache.set(t.meeting_id, attendeesOf.all(t.meeting_id));
+    for (const a of resolveAssignees(t.assignee, cache.get(t.meeting_id))) insert.run(t.id, a.userId, a.displayName);
   }
 }
 
@@ -288,43 +281,36 @@ export function todoQueries(sql, { tx, attendees, speakers }) {
       });
     },
     backfillTodos() {
-      // Seed any todos missing from summaries. Use each summary's own created_at
-      // (falling back to the meeting's start) so backfilled todos carry the real
-      // meeting date — not the time the backfill happened to run. Otherwise every
-      // backfilled item collapses onto one day in the Action items view.
+      // Seed any todos missing from summaries, dated like the pipeline dates new
+      // ones: by the meeting's start, not by when the backfill or a regenerated
+      // summary happened to run.
       // seedMissingTodos matches original text too, so an item a person edited
       // or deleted never comes back on the next boot.
       const rows = sql.prepare(
         `SELECT s.meeting_id, m.guild_id, s.notes_json,
-                COALESCE(s.created_at, m.started_at) AS created_at
+                COALESCE(m.started_at, s.created_at) AS created_at
            FROM summaries s JOIN meetings m ON m.id = s.meeting_id`
       ).all();
       let n = 0;
       for (const row of rows) {
-        const notes = JSON.parse(row.notes_json);
+        const notes = parseNotesRow(row);
+        if (!notes) continue; // this runs at every start: one bad row must not stop it
         n += queries.seedMissingTodos(row.meeting_id, row.guild_id, notes.actionItems || [], row.created_at);
       }
-      // Repair pass: realign any existing todo whose created_at drifted from its
-      // summary date (e.g. seeded by an older backfill that used now()).
+      // Repair pass: realign any existing todo whose created_at is not its
+      // meeting's date (e.g. seeded by an older backfill that used now()).
       queries.realignTodoDates();
       return n;
     },
-    // Re-stamp every todo's created_at to its summary's created_at (or the
-    // meeting's started_at). Fixes historical rows that were all seeded with the
+    // Re-stamp every todo's created_at to its meeting's started_at. Fixes historical rows that were all seeded with the
     // backfill run time. Returns the number of rows changed.
     realignTodoDates() {
       const r = sql.prepare(
         `UPDATE todos
-            SET created_at = COALESCE(
-              (SELECT s.created_at FROM summaries s WHERE s.meeting_id = todos.meeting_id),
-              (SELECT m.started_at FROM meetings m WHERE m.id = todos.meeting_id),
-              created_at
-            )
-          WHERE meeting_id IS NOT NULL
-            AND created_at IS NOT (
-              SELECT COALESCE(s.created_at, m.started_at)
-                FROM meetings m LEFT JOIN summaries s ON s.meeting_id = m.id
-               WHERE m.id = todos.meeting_id
+            SET created_at = (SELECT m.started_at FROM meetings m WHERE m.id = todos.meeting_id)
+          WHERE EXISTS (
+              SELECT 1 FROM meetings m
+               WHERE m.id = todos.meeting_id AND m.started_at IS NOT NULL AND m.started_at != todos.created_at
             )`
       ).run();
       return r.changes;

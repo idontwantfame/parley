@@ -14,6 +14,7 @@
 
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import { withUpgradeLock } from './migrations.js';
 
 const scryptAsync = promisify(scrypt);
 
@@ -50,7 +51,10 @@ const FIRST_RUN_PASSWORD_BYTES = 15;
 // app_settings key marking an install whose seeded password went to the log
 // (older versions seeded admin/admin and never set it).
 const FIRST_RUN_MARKER = 'first_run_password_in_log';
+// app_settings key: which sign-in rules the current SSO sessions were granted under.
+const SSO_RULES = 'sso_rules';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const SSO_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 // Usernames longer than this are rejected at creation and at login (so a huge
 // login body never reaches the rate limiter or the database).
 export const USERNAME_MAX = 64;
@@ -142,8 +146,10 @@ export function normalizeUsername(name) {
 // `firstRunPassword` (tests) replaces the random first-run password.
 export function installUsers(db, { now = () => new Date().toISOString(), firstRunPassword = null, log = console } = {}) {
   const sql = db.sql;
-  sql.exec(SCHEMA);
-  migrateOidcColumns(sql);
+  withUpgradeLock(sql, () => {
+    sql.exec(SCHEMA);
+    migrateOidcColumns(sql);
+  });
   hashLegacySessions(sql);
 
   const api = {
@@ -261,6 +267,9 @@ export function installUsers(db, { now = () => new Date().toISOString(), firstRu
       const usable = isUsableHash(row?.password_hash);
       const valid = await verifyPassword(password, usable ? row.password_hash : getDummyHash());
       if (!row || !usable || !valid) return null;
+      // The password may have been changed while it was checked. What was gained
+      // with the old one must not outlive the change, so the check no longer counts.
+      if (this.getUserByUsername(username)?.password_hash !== row.password_hash) return null;
       return this.getUser(row.id);
     },
 
@@ -275,6 +284,9 @@ export function installUsers(db, { now = () => new Date().toISOString(), firstRu
         .run(hashToken(token), userId, created, expires);
       return { token, expiresAt: expires };
     },
+    // Groups and admin rights from the identity provider are only checked at
+    // sign-in, so these sessions are short.
+    createSsoSession(userId) { return this.createSession(userId, SSO_SESSION_TTL_MS); },
     // Resolve a session token to its public user, or null if missing/expired.
     getSessionUser(token) {
       if (!token) return null;
@@ -297,6 +309,31 @@ export function installUsers(db, { now = () => new Date().toISOString(), firstRu
     revokePasswordOnlySessions(keepUserId = null) {
       sql.prepare(`DELETE FROM sessions WHERE user_id IS NOT ?
         AND user_id IN (SELECT id FROM users WHERE oidc_subject IS NULL)`).run(keepUserId);
+    },
+    // The rules for single sign-on changed: linked accounts must sign in again
+    // under the new ones, except `keepUserId` (the admin who changed them).
+    revokeSsoSessions(keepUserId = null) {
+      sql.prepare(`DELETE FROM sessions WHERE user_id IS NOT ?
+        AND user_id IN (SELECT id FROM users WHERE oidc_subject IS NOT NULL)`).run(keepUserId);
+    },
+    // The sign-in rules (settingsFingerprint) the current SSO sessions belong to.
+    rememberSsoRules(fingerprint) {
+      sql.prepare(`INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)`).run(SSO_RULES, fingerprint);
+    },
+    // At a start: end SSO sessions when the rules were changed in the settings
+    // file. The first time, they come from an older version, which let them last
+    // 30 days: they get the time a new one would.
+    applySsoRules(fingerprint) {
+      const known = sql.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(SSO_RULES)?.value;
+      if (known === fingerprint) return;
+      if (known) this.revokeSsoSessions();
+      else this.shortenSsoSessions();
+      this.rememberSsoRules(fingerprint);
+    },
+    shortenSsoSessions() {
+      const latest = new Date(Date.now() + SSO_SESSION_TTL_MS).toISOString();
+      sql.prepare(`UPDATE sessions SET expires_at = ? WHERE expires_at > ?
+        AND user_id IN (SELECT id FROM users WHERE oidc_subject IS NOT NULL)`).run(latest, latest);
     },
     purgeExpiredSessions() {
       // Real clock, matching how createSession computes expires_at.

@@ -15,6 +15,9 @@ import { readdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { IMPORT_UPLOADS_DIR } from '../config/env.js';
+import { recordedUntilMs } from '../voice/audio.js';
+import { meetingProgress } from '../pipeline/progress.js';
+import { failedAudioExpiresAt } from './failed-audio.js';
 
 export const IMPORT_INTERRUPTED = 'Parley restarted while this recording was being imported.';
 
@@ -29,6 +32,14 @@ async function reconcileImport(db, meeting, audioRoot, { remove, log }) {
   } catch (error) {
     log.warn?.(`[reconcile] could not remove audio for import ${meeting.id}: ${error.message}`);
   }
+}
+
+// A crash leaves no stored end. Take it from what was saved: a retry days later
+// must not become the end of the meeting. (An import's end is known later.)
+function interruptedAt(db, meeting, audioRoot) {
+  if (meeting.ended_at || meeting.source === 'import') return null;
+  const endMs = recordedUntilMs(join(audioRoot, String(meeting.id))) ?? db.lastUtteranceEndMs(meeting.id);
+  return endMs === null ? meeting.started_at : new Date(endMs).toISOString();
 }
 
 // Uploads still waiting at boot belong to requests that never finished.
@@ -52,7 +63,7 @@ async function sweepUploads(importsRoot, { readdir, remove, log }) {
 const KEEP_AUDIO_STATUSES = new Set(['recording', 'processing', 'speaker_review', 'transcription_failed', 'summary_failed']);
 
 export async function reconcileOnBoot(db, audioRoot, {
-  readdir = readdirSync, remove = rm, log = console, retentionDays = 30,
+  readdir = readdirSync, remove = rm, log = console, retentionDays = 30, failedRetentionDays = 0,
   importsRoot = join(dirname(audioRoot), IMPORT_UPLOADS_DIR),
 } = {}) {
   let orphanMeetings = 0;
@@ -62,20 +73,22 @@ export async function reconcileOnBoot(db, audioRoot, {
 
   // 1) Orphaned meetings from a crash mid-pipeline.
   for (const m of db.findOrphanedMeetings()) {
-    db.setMeetingStatus(m.id, 'transcription_failed');
+    db.setMeetingStatus(m.id, 'transcription_failed', interruptedAt(db, m, audioRoot));
     if (m.source === 'import') await reconcileImport(db, m, audioRoot, { remove, log });
     orphanMeetings += 1;
     log.warn?.(`[reconcile] meeting ${m.id} was mid-pipeline at last shutdown → transcription_failed (retry from the dashboard).`);
   }
 
-  const sweptDirs = await sweepAudio(db, audioRoot, { readdir, remove, log, retentionDays });
+  const sweptDirs = await sweepAudio(db, audioRoot, { readdir, remove, log, retentionDays, failedRetentionDays });
   const sweptUploads = await sweepUploads(importsRoot, { readdir, remove, log });
   return { orphanMeetings, sweptDirs, sweptUploads };
 }
 
-export async function sweepAudio(db, audioRoot, { readdir = readdirSync, remove = rm, log = console, retentionDays = 30 } = {}) {
+export async function sweepAudio(db, audioRoot, {
+  readdir = readdirSync, remove = rm, log = console, retentionDays = 30, failedRetentionDays = 0, now = Date.now(),
+} = {}) {
   let sweptDirs = 0;
-  const cutoff = Date.now() - retentionDays * 86_400_000;
+  const cutoff = now - retentionDays * 86_400_000;
   let dirs = [];
   try { dirs = readdir(audioRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name); }
   catch { dirs = []; } // no audio root yet → nothing to sweep
@@ -91,8 +104,11 @@ export async function sweepAudio(db, audioRoot, { readdir = readdirSync, remove 
       && (meeting.audio_retained || meeting.transcription_complete === 0);
     if (stillUseful && (retentionDays === 0 || !(Date.parse(meeting.ended_at) <= cutoff))) continue;
     // Remove when the meeting is gone (deleted) or in a terminal state that no
-    // longer needs the PCM. Keep dirs for meetings that might still be retried.
-    if (!meeting || !KEEP_AUDIO_STATUSES.has(meeting.status)) {
+    // longer needs the PCM. Keep dirs for meetings that might still be retried,
+    // until the time for that is over.
+    const expiresAt = meeting ? failedAudioExpiresAt(db, meeting, { days: failedRetentionDays, keptDays: retentionDays, now }) : null;
+    const expired = expiresAt !== null && Date.parse(expiresAt) <= now && !meetingProgress(id);
+    if (!meeting || expired || !KEEP_AUDIO_STATUSES.has(meeting.status)) {
       try {
         await remove(join(audioRoot, name), { recursive: true, force: true });
         if (meeting?.audio_retained) db.setAudioRetained(id, false);

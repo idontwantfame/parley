@@ -189,3 +189,24 @@ test('hasUtterances answers whether a meeting has any transcript line, without l
   assert.equal(db.hasUtterances(id), true);
   assert.equal(db.hasUtterances(id + 1), false);
 });
+
+test('the timeline counts days in the time zone it is asked for', () => {
+  const db = openDb(':memory:');
+  const now = Date.parse('2026-03-30T12:00:00.000Z');
+  // 23:30 on the 29th in Los Angeles, already the 30th in UTC and in Tokyo.
+  db.createMeeting({ guildId: 'g', channelId: 'c', channelName: 'x', startedAt: '2026-03-30T06:30:00.000Z' });
+  const counted = (timeZone) => db.meetingsTimeline('g', 3, { timeZone, now }).map(({ date, count }) => `${date.slice(5)}:${count}`);
+  assert.deepEqual(counted('America/Los_Angeles'), ['03-28:0', '03-29:1', '03-30:0']);
+  assert.deepEqual(counted('UTC'), ['03-28:0', '03-29:0', '03-30:1']);
+  assert.deepEqual(counted('Asia/Tokyo'), ['03-28:0', '03-29:0', '03-30:1']);
+  assert.deepEqual(counted('Not/AZone'), db.meetingsTimeline('g', 3, { now }).map(({ date, count }) => `${date.slice(5)}:${count}`));
+});
+
+test('the timeline has every day once, also when the clocks change', () => {
+  const db = openDb(':memory:');
+  for (const at of ['2026-03-30T00:30:00.000Z', '2026-10-26T00:30:00.000Z']) { // Berlin: 29 March and 25 October
+    const dates = db.meetingsTimeline('g', 30, { timeZone: 'Europe/Berlin', now: Date.parse(at) }).map((d) => d.date);
+    assert.equal(new Set(dates).size, 30);
+    assert.equal(dates.at(-1), at.slice(0, 10));
+  }
+});

@@ -1,6 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { dashboardQueries } from './dashboard-queries.js';
-import { migrateEditableTodos, todoQueries } from './todo-queries.js';
+import { migrate } from './migrations.js';
+import { todoQueries } from './todo-queries.js';
+import { NOTES_TITLE, parseNotesRow } from './stored-notes.js';
 
 // Utterance rows with per-guild speaker renames applied (append WHERE/ORDER).
 const GUILD_SPEAKER = (column) => `${column} NOT LIKE 'import-%' AND ${column} NOT LIKE 'shared-%'`;
@@ -109,92 +111,22 @@ CREATE TABLE IF NOT EXISTS campaign_channels (
 
 export function openDb(path) {
   const sql = new DatabaseSync(path);
-  sql.exec('PRAGMA journal_mode = WAL');
-  // Wait up to 5s for a held write lock instead of failing instantly with
-  // SQLITE_BUSY ("database is locked"). WAL gives many readers + one writer;
-  // this covers brief writer/writer or writer/checkpoint overlap (e.g. the web
-  // UI reading while the bot writes on meeting-end). ponytail: 5s ceiling, not a
-  // fix for two concurrent bot instances — run one.
-  sql.exec('PRAGMA busy_timeout = 5000');
-  sql.exec(SCHEMA);
-
-  // Migration: track whether every submitted audio track transcribed. NULL is
-  // intentionally preserved for legacy meetings whose completeness is unknown.
-  const meetingCols = sql.prepare(`PRAGMA table_info(meetings)`).all();
-  // source: 'import' for a recording uploaded from the dashboard, NULL for a
-  // Discord capture. import_error: why an import failed, for the dashboard.
-  for (const column of ['delivery_status', 'delivery_error', 'delivery_summary_at', 'source', 'import_error']) {
-    if (!meetingCols.some((c) => c.name === column)) sql.exec(`ALTER TABLE meetings ADD COLUMN ${column} TEXT`);
+  try {
+    // Wait up to 5s for a held write lock instead of failing instantly with
+    // SQLITE_BUSY ("database is locked"). WAL gives many readers + one writer;
+    // this covers brief writer/writer or writer/checkpoint overlap (e.g. the web
+    // UI reading while the bot writes on meeting-end). ponytail: 5s ceiling, not a
+    // fix for two concurrent bot instances — run one. Set before anything else:
+    // switching to WAL needs the lock as well.
+    sql.exec('PRAGMA busy_timeout = 5000');
+    sql.exec('PRAGMA journal_mode = WAL');
+    migrate(sql, SCHEMA);
+  } catch (e) {
+    sql.close();
+    throw e;
   }
-  if (!meetingCols.some((c) => c.name === 'transcription_complete')) {
-    sql.exec(`ALTER TABLE meetings ADD COLUMN transcription_complete INTEGER`);
-  }
-  // Migration: campaign memory. campaign_id groups sessions into a campaign;
-  // journaled_at marks a session already folded into its campaign journal.
-  if (!meetingCols.some((c) => c.name === 'campaign_id')) {
-    sql.exec(`ALTER TABLE meetings ADD COLUMN campaign_id INTEGER`);
-  }
-  if (!meetingCols.some((c) => c.name === 'journaled_at')) {
-    sql.exec(`ALTER TABLE meetings ADD COLUMN journaled_at TEXT`);
-  }
-  sql.exec(`CREATE INDEX IF NOT EXISTS meetings_campaign ON meetings(campaign_id)`);
   // Interrupted journal updates are reset by resetInterruptedJournals() at boot
   // (reconcileOnBoot), not here: CLI scripts open the same db beside the bot.
-
-  // Migration: add summary_language to dbs created before the column existed.
-  const cols = sql.prepare(`PRAGMA table_info(guild_config)`).all();
-  if (!cols.some((c) => c.name === 'keep_audio')) {
-    sql.exec('ALTER TABLE guild_config ADD COLUMN keep_audio INTEGER');
-  }
-  if (!sql.prepare('PRAGMA table_info(meetings)').all().some((c) => c.name === 'audio_retained')) {
-    sql.exec('ALTER TABLE meetings ADD COLUMN audio_retained INTEGER NOT NULL DEFAULT 0');
-  }
-  if (!cols.some((c) => c.name === 'bot_nickname')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN bot_nickname TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'summary_language')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN summary_language TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'summary_prompt')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN summary_prompt TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'overview_prompt')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN overview_prompt TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'ollama_think')) {
-    sql.exec('ALTER TABLE guild_config ADD COLUMN ollama_think INTEGER');
-  }
-  if (!cols.some((c) => c.name === 'auto_join_min_people')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN auto_join_min_people INTEGER`);
-  }
-  if (!cols.some((c) => c.name === 'auto_join_channel_ids')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN auto_join_channel_ids TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'shared_mic_user_ids')) {
-    sql.exec('ALTER TABLE guild_config ADD COLUMN shared_mic_user_ids TEXT');
-  }
-  // Migration: add cloud STT columns to dbs created before they existed.
-  if (!cols.some((c) => c.name === 'stt_provider')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN stt_provider TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'stt_model')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN stt_model TEXT`);
-  }
-  // Migration: add summarizer fallback columns to dbs created before they
-  // existed. NULL means "no fallback", preserving single-provider behaviour.
-  if (!cols.some((c) => c.name === 'summarizer_fallback_provider')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN summarizer_fallback_provider TEXT`);
-  }
-  if (!cols.some((c) => c.name === 'summarizer_fallback_model')) {
-    sql.exec(`ALTER TABLE guild_config ADD COLUMN summarizer_fallback_model TEXT`);
-  }
-  // Migration: add per-stage timing metrics to dbs created before this column
-  // existed (Measurement section of the speed plan).
-  const summaryCols = sql.prepare(`PRAGMA table_info(summaries)`).all();
-  if (!summaryCols.some((c) => c.name === 'timings_json')) {
-    sql.exec(`ALTER TABLE summaries ADD COLUMN timings_json TEXT`);
-  }
-  migrateEditableTodos(sql);
 
   // Run fn inside a transaction, or inline when tx() already opened one.
   // (DatabaseSync.isTransaction needs a newer Node than engines allows.)
@@ -276,13 +208,16 @@ export function openDb(path) {
     deleteMeeting(id) {
       sql.exec('BEGIN');
       try {
+        // Imported and shared-microphone voices exist only in their recording, so
+        // their names go with it. After a merge, the ids of other meetings count too.
+        sql.prepare(`DELETE FROM speaker_names WHERE user_id LIKE ? OR user_id LIKE ? OR user_id IN (
+            SELECT user_id FROM utterances WHERE meeting_id = ? AND (user_id LIKE 'import-%' OR user_id LIKE 'shared-%'))`)
+          .run(`import-${Number(id)}-%`, `shared-${Number(id)}-%`, id);
         sql.prepare(`DELETE FROM utterances WHERE meeting_id = ?`).run(id);
         sql.prepare(`DELETE FROM attendees WHERE meeting_id = ?`).run(id);
         sql.prepare(`DELETE FROM summaries WHERE meeting_id = ?`).run(id);
         sql.prepare(`DELETE FROM todo_assignees WHERE todo_id IN (SELECT id FROM todos WHERE meeting_id = ?)`).run(id);
         sql.prepare(`DELETE FROM todos WHERE meeting_id = ?`).run(id);
-        // An import's speakers exist only in that recording; drop their renames.
-        sql.prepare(`DELETE FROM speaker_names WHERE user_id LIKE ?`).run(`import-${Number(id)}-%`);
         sql.prepare(`DELETE FROM meetings WHERE id = ?`).run(id);
         sql.exec('COMMIT');
       } catch (e) {
@@ -293,14 +228,16 @@ export function openDb(path) {
     // Move all utterances + attendees from sourceIds into targetId, then delete
     // the source meetings and their summaries. Todos a person touched move to
     // the target (one that would duplicate a target todo is dropped); untouched
-    // ones are deleted. Re-summarizing the merged transcript is the caller's
-    // job. Returns the ids actually merged.
+    // ones are deleted. The target then spans all parts and stays 'processing'
+    // until the caller has summarized the merged transcript, so a crash in
+    // between is recovered at the next start. Returns the ids actually merged.
     mergeMeetings(targetId, sourceIds) {
       const sources = (sourceIds || []).map(Number).filter((s) => s && s !== targetId);
       if (sources.length === 0) return [];
       const placeholders = sources.map(() => '?').join(',');
       sql.exec('BEGIN');
       try {
+        this.combineMeetingRows(targetId, sources);
         // If any merged piece was already folded into a campaign journal, its
         // content is there; don't fold the combined session in a second time.
         sql.prepare(
@@ -329,6 +266,23 @@ export function openDb(path) {
       }
       return sources;
     },
+    // The target's own columns after a merge: times, status and what is missing.
+    // An unknown number of failures (NULL on an incomplete part) stays unknown.
+    combineMeetingRows(targetId, sourceIds) {
+      const parts = [targetId, ...sourceIds].map((id) => this.getMeeting(id)).filter(Boolean);
+      const isIncomplete = (m) => m.transcription_complete === 0;
+      const earliest = parts.reduce((a, b) => (Date.parse(b.started_at) < Date.parse(a.started_at) ? b : a));
+      const ended = parts.filter((m) => m.ended_at);
+      const latest = ended.length ? ended.reduce((a, b) => (Date.parse(b.ended_at) > Date.parse(a.ended_at) ? b : a)) : null;
+      const failures = parts.some((m) => isIncomplete(m) && m.transcription_failures === null)
+        ? null : parts.reduce((sum, m) => sum + (m.transcription_failures ?? 0), 0);
+      const target = parts.find((m) => m.id === targetId);
+      sql.prepare(`UPDATE meetings SET status = 'processing', merged_at = ?, started_at = ?, ended_at = ?,
+          lost_turns = ?, transcription_failures = ?, transcription_complete = ? WHERE id = ?`)
+        .run(new Date().toISOString(), earliest.started_at, latest?.ended_at ?? null,
+          parts.reduce((sum, m) => sum + m.lost_turns, 0), failures,
+          parts.some(isIncomplete) ? 0 : target.transcription_complete, targetId);
+    },
     // Drop a meeting's summary before re-summarizing it. Its todos stay:
     // replaceAutoTodos decides which ones the new summary replaces.
     clearSummary(meetingId) {
@@ -350,8 +304,18 @@ export function openDb(path) {
       // ended_at only fills in when still null: the recording-stop timestamp
       // (stamped at 'processing') must win over the pipeline-finish timestamp
       // passed at 'done', so durations reflect recording time, not pipeline time.
-      sql.prepare(`UPDATE meetings SET status = ?, ended_at = COALESCE(ended_at, ?) WHERE id = ?`)
-        .run(status, endedAt, id);
+      sql.prepare(`UPDATE meetings SET status = ?, status_at = ?, ended_at = COALESCE(ended_at, ?) WHERE id = ?`)
+        .run(status, new Date().toISOString(), endedAt, id);
+    },
+    // The pipeline finished. A recording normally stored its end when it stopped;
+    // after a crash the last line is closer to it than the time of a later retry.
+    setMeetingDone(id) {
+      const endMs = this.lastUtteranceEndMs(id);
+      this.setMeetingStatus(id, 'done', (endMs === null ? new Date() : new Date(endMs)).toISOString());
+    },
+    /** End of the last stored line (epoch ms), or null without a transcript. */
+    lastUtteranceEndMs(meetingId) {
+      return sql.prepare(`SELECT MAX(end_ms) AS end_ms FROM utterances WHERE meeting_id = ?`).get(meetingId).end_ms;
     },
     listRecent(guildId, limit = 10) {
       return sql.prepare(
@@ -406,11 +370,15 @@ export function openDb(path) {
       sql.prepare(`INSERT INTO utterances (meeting_id, user_id, display_name, start_ms, end_ms, text)
                    VALUES (?, ?, ?, ?, ?, ?)`).run(meetingId, userId, displayName, startMs, endMs, text);
     },
+    setLostTurns(meetingId, count) {
+      sql.prepare(`UPDATE meetings SET lost_turns = ? WHERE id = ?`).run(count, meetingId);
+    },
     setTranscriptionComplete(meetingId, complete) {
       sql.prepare(`UPDATE meetings SET transcription_complete = ? WHERE id = ?`)
         .run(complete == null ? null : (complete ? 1 : 0), meetingId);
     },
-    replaceUtterances(meetingId, utterances, { complete, sharedSpeakers }) {
+    // `failures`: how many recorded turns have no transcript (null = unknown).
+    replaceUtterances(meetingId, utterances, { complete, failures = complete ? 0 : null, sharedSpeakers }) {
       const insert = sql.prepare(
         `INSERT INTO utterances (meeting_id, user_id, display_name, start_ms, end_ms, text)
          VALUES (?, ?, ?, ?, ?, ?)`
@@ -425,10 +393,10 @@ export function openDb(path) {
         for (const u of utterances) {
           insert.run(meetingId, u.userId, u.displayName, u.startMs, u.endMs, u.text);
         }
-        sql.prepare(`UPDATE meetings SET transcription_complete = ? WHERE id = ?`)
-          .run(complete ? 1 : 0, meetingId);
+        sql.prepare(`UPDATE meetings SET transcription_complete = ?, transcription_failures = ? WHERE id = ?`)
+          .run(complete ? 1 : 0, failures, meetingId);
         if (sharedSpeakers?.size) {
-          sql.prepare(`UPDATE meetings SET status = 'speaker_review' WHERE id = ?`).run(meetingId);
+          this.setMeetingStatus(meetingId, 'speaker_review');
         }
         sql.exec('COMMIT');
       } catch (err) {
@@ -486,7 +454,7 @@ export function openDb(path) {
          SELECT u.id, u.meeting_id, u.user_id, COALESCE(n.display_name, u.display_name) AS display_name,
            u.start_ms, u.end_ms, u.text,
            m.started_at AS meeting_started_at, m.channel_name AS meeting_channel,
-           json_extract(s.notes_json, '$.title') AS meeting_title
+           ${NOTES_TITLE} AS meeting_title
          FROM hits h
          JOIN utterances u ON u.id = h.id
          JOIN meetings m ON m.id = h.meeting_id
@@ -510,9 +478,10 @@ export function openDb(path) {
       const row = sql.prepare(`SELECT * FROM summaries WHERE meeting_id = ?`).get(meetingId);
       if (!row) return null;
       const { notes_json, talktime_json, timings_json, ...rest } = row;
-      let timings = null;
-      try { if (timings_json) timings = JSON.parse(timings_json); } catch { /* null-safe */ }
-      return { ...rest, notes: JSON.parse(notes_json), talktime: JSON.parse(talktime_json), timings };
+      const notes = parseNotesRow(row);
+      if (!notes) return null; // damaged: as if the meeting had no notes yet, so they can be regenerated
+      const optional = (text, fallback) => { try { return JSON.parse(text) ?? fallback; } catch { return fallback; } };
+      return { ...rest, notes, talktime: optional(talktime_json, []), timings: optional(timings_json, null) };
     },
     listGuilds() {
       return sql.prepare(
@@ -524,10 +493,10 @@ export function openDb(path) {
     // Has this guild ever been seen (meetings, settings or the bot's guild list)?
     isKnownGuild(guildId) {
       return !!sql.prepare(
-        `SELECT 1 FROM meetings WHERE guild_id = ?1
-         UNION ALL SELECT 1 FROM guild_config WHERE guild_id = ?1
-         UNION ALL SELECT 1 FROM guilds WHERE guild_id = ?1 LIMIT 1`
-      ).get(guildId);
+        `SELECT 1 FROM meetings WHERE guild_id = ?
+         UNION ALL SELECT 1 FROM guild_config WHERE guild_id = ?
+         UNION ALL SELECT 1 FROM guilds WHERE guild_id = ? LIMIT 1`
+      ).get(guildId, guildId, guildId); // a reused ?1 fails on Node 24.0 to 24.6
     },
     // Persist a guild's human name so the web UI can label it without a live
     // Discord client (e.g. the standalone API server). Called on bot ready /
@@ -589,15 +558,17 @@ export function openDb(path) {
     // includePast, earlier recordings from that channel that aren't in another
     // campaign join this one too. Returns how many past sessions were attached.
     linkCampaignChannel(campaignId, { guildId, channelId, channelName = null, includePast = false }) {
-      sql.prepare(
-        `INSERT INTO campaign_channels (channel_id, campaign_id, guild_id, channel_name) VALUES (?, ?, ?, ?)
-         ON CONFLICT(channel_id) DO UPDATE SET campaign_id = excluded.campaign_id,
-           channel_name = COALESCE(excluded.channel_name, campaign_channels.channel_name)`
-      ).run(channelId, campaignId, guildId, channelName);
-      if (!includePast) return 0;
-      return Number(sql.prepare(
-        `UPDATE meetings SET campaign_id = ? WHERE channel_id = ? AND guild_id = ? AND campaign_id IS NULL`
-      ).run(campaignId, channelId, guildId).changes);
+      return tx(() => {
+        sql.prepare(
+          `INSERT INTO campaign_channels (channel_id, campaign_id, guild_id, channel_name) VALUES (?, ?, ?, ?)
+           ON CONFLICT(channel_id) DO UPDATE SET campaign_id = excluded.campaign_id,
+             channel_name = COALESCE(excluded.channel_name, campaign_channels.channel_name)`
+        ).run(channelId, campaignId, guildId, channelName);
+        if (!includePast) return 0;
+        return Number(sql.prepare(
+          `UPDATE meetings SET campaign_id = ? WHERE channel_id = ? AND guild_id = ? AND campaign_id IS NULL`
+        ).run(campaignId, channelId, guildId).changes);
+      });
     },
     // Only removes the link when the channel belongs to this campaign.
     unlinkCampaignChannel(campaignId, channelId) {
