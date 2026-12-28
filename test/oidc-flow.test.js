@@ -394,3 +394,20 @@ test('without a group allowlist, auto-create is off: unknown identities get no_a
   assert.equal(run.session, null);
   assert.equal(ctx.users.countUsers(), 1);
 });
+
+test('a sign-in that is under way when the rules change gets no session under the old ones', async (t) => {
+  const ctx = await setup(t);
+  ctx.users.createUser({ username: 'boss', password: 'password-9', isAdmin: true });
+  const login = await jpost(ctx.base, '/api/auth/login', { username: 'boss', password: 'password-9' });
+  const cookie = pair(cookieNamed(login, 'parley_session'));
+  const before = ctx.users.countUsers();
+  ctx.provider.beforeToken = async () => {
+    const res = await fetch(`${ctx.base}/api/system/auth`, { method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie }, body: JSON.stringify({ allowedGroups: ['board'] }) });
+    assert.equal(res.status, 200);
+  };
+  const { session, location } = await signIn(ctx);
+  assert.equal(session, null);
+  assert.match(location, /provider_error/);
+  assert.equal(ctx.users.countUsers(), before, 'and no account');
+});

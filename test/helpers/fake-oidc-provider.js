@@ -100,7 +100,8 @@ export async function startFakeProvider({ clientId = 'parley-client', clientSecr
     return claims;
   }
 
-  app.post('/application/o/token/', (req, res) => {
+  app.post('/application/o/token/', async (req, res) => {
+    await p.beforeToken?.();
     p.requests.token += 1;
     const { id, secret } = clientCredentials(req);
     if (id !== clientId || secret !== clientSecret) return res.status(401).json({ error: 'invalid_client' });

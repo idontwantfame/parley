@@ -90,6 +90,11 @@ export function createFixedWindowLimiter({ limit, windowMs, now = () => Date.now
       windows.set(key, { start: t, count: 1 });
       return 1 <= limit;
     },
+    // Whether the next hit would be over the limit, without counting one.
+    isUsedUp(key) {
+      const w = windows.get(key);
+      return !!w && now() - w.start < windowMs && w.count >= limit;
+    },
     retryAfterSec(key) {
       const w = windows.get(key);
       return w ? Math.max(1, Math.ceil((w.start + windowMs - now()) / 1000)) : 0;

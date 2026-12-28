@@ -105,11 +105,19 @@ async function finishLogin(req, res, flow, { users, oidc, log }) {
     pkceCodeVerifier: flow.codeVerifier, expectedState: flow.state, expectedNonce: flow.nonce, idTokenExpected: true,
   });
   const claims = await signedInClaims(configuration, tokens, settings, log);
+  // The rules may change during each wait. Sessions of the old ones were ended
+  // then, so this sign-in must not add another.
+  const refuseIfRulesChanged = () => {
+    if (settingsFingerprint(oidc.settings()) === settingsFingerprint(settings)) return;
+    throw new SignInError('provider_error', 'the sign-in settings changed in the meantime');
+  };
+  refuseIfRulesChanged();
   const result = resolveSsoAccount({ users, settings, log, profile: profileFromClaims(claims, settings.groupsClaim) });
   if (result.error) throw new SignInError(result.error, `account rules refused the sign-in (${result.error})`);
   if (result.user.isAdmin) await recordAdminSignIn(result.user, flow, { users, oidc, log });
+  refuseIfRulesChanged();
   if (req.sessionToken) users.deleteSession(req.sessionToken); // no session reuse across identities
-  const { token, expiresAt } = users.createSession(result.user.id);
+  const { token, expiresAt } = users.createSsoSession(result.user.id);
   setSessionCookie(res, token, expiresAt, secureFor(req, settings));
   log.info?.(`[oidc] "${result.user.username}" signed in with single sign-on.`);
   res.redirect(302, flow.returnTo);

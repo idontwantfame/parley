@@ -11,7 +11,8 @@
 // sign-in settings are *verified* — an admin completed an SSO sign-in with
 // them. OIDC_VERIFIED stores a fingerprint of those settings, so any change to
 // them (or a hand edit of .env) un-verifies automatically. Recovery after a
-// provider outage: set PASSWORD_LOGIN=true in .env and restart.
+// provider outage: set PASSWORD_LOGIN=true in the environment and restart; it
+// wins over the file the dashboard writes (src/config/env.js).
 
 import { createHash } from 'node:crypto';
 import { resolveEnvFile } from '../config/env.js';

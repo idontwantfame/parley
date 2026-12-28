@@ -18,6 +18,8 @@ import { Router } from 'express';
 import { USERNAME_MAX } from '../store/users.js';
 import { AUTH_DEFAULTS } from '../config/auth-settings.js';
 import { isHttpsUrl } from '../store/oidc-settings.js';
+import { ADDRESS_FAILURES, ADDRESS_WINDOW_MS, createCheckGate } from './sign-in-limits.js';
+import { createFixedWindowLimiter } from './oidc-flows.js';
 import { readCookie, SESSION_COOKIE, setSessionCookie, clearSessionCookie } from './cookies.js';
 
 // Minimum password length, enforced on every set/change/reset path. Kept modest
@@ -174,6 +176,16 @@ export function sameOrigin(req, res, next) {
 
 export function authRouter({ users, oidc = SSO_OFF, now = () => Date.now(), loginLimiter = createLoginLimiter({ now }) }) {
   const r = Router();
+  // The limiter above is per account; this one stops one client from trying many.
+  // Fixed windows: many people can share an address (a proxy), and their typos
+  // must not add up over a day.
+  const addressLimiter = createFixedWindowLimiter({ limit: ADDRESS_FAILURES, windowMs: ADDRESS_WINDOW_MS, now });
+  const checks = createCheckGate();
+  const refuseWhenBusy = (res) => {
+    if (!checks.isFull()) return false;
+    res.set('Retry-After', '1').status(503).json({ error: 'Too many sign-ins at once. Try again in a moment.' });
+    return true;
+  };
   // Secure cookies over https, and whenever the public URL is https (a TLS
   // proxy that does not send X-Forwarded-Proto must not get plain cookies).
   const secure = (req) => req.secure || isHttpsUrl(oidc.settings().publicUrl);
@@ -190,16 +202,24 @@ export function authRouter({ users, oidc = SSO_OFF, now = () => Date.now(), logi
     // Rate-limit per (ip, username) so one attacker can't lock everyone out and
     // a distributed guess against one account still trips per-IP keys.
     const limitKey = `${req.ip ?? ''}|${username.toLowerCase()}`;
-    const retryAfter = loginLimiter.retryAfterSec(limitKey);
+    const address = req.ip ?? '';
+    const retryAfter = loginLimiter.retryAfterSec(limitKey)
+      ?? (addressLimiter.isUsedUp(address) ? addressLimiter.retryAfterSec(address) : null);
     if (retryAfter !== null) {
       res.set('Retry-After', String(retryAfter));
       return res.status(429).json({ error: `Too many failed login attempts. Try again in ${retryAfter}s.` });
     }
+    if (refuseWhenBusy(res)) return;
     // Count the attempt before the (async) password check so parallel guesses
     // can't all pass the check above; a correct password clears it again.
     loginLimiter.fail(limitKey);
-    const user = await users.authenticate(username, password);
-    if (!user) return res.status(401).json({ error: 'Invalid username or password.' });
+    const user = await checks.run(() => users.authenticate(username, password));
+    if (!user) {
+      addressLimiter.hit(address);
+      return res.status(401).json({ error: 'Invalid username or password.' });
+    }
+    // Password sign-in may have been switched off while the check ran.
+    if (!oidc.passwordLoginEnabled()) return res.status(403).json({ error: PASSWORD_LOGIN_OFF_ERROR });
     loginLimiter.reset(limitKey);
     const { token, expiresAt } = users.createSession(user.id);
     setSessionCookie(res, token, expiresAt, secure(req));
@@ -261,8 +281,9 @@ export function authRouter({ users, oidc = SSO_OFF, now = () => Date.now(), logi
     const row = users.getUserByUsername(req.user.username);
     const mustChange = !!row?.must_change_password;
     if (!mustChange) {
+      if (refuseWhenBusy(res)) return;
       loginLimiter.fail(limitKey);
-      if (!(await users.authenticate(req.user.username, current))) {
+      if (!(await checks.run(() => users.authenticate(req.user.username, current)))) {
         return res.status(400).json({ error: 'Current password is incorrect.' });
       }
       loginLimiter.reset(limitKey);

@@ -12,13 +12,15 @@
 // only *effectively* off once an admin has signed in with SSO under the
 // current settings (ssoVerified); turning it off additionally requires the
 // acting admin's own account to be SSO-linked. When it does switch off, the
-// sessions of accounts without SSO are ended (except the acting admin's).
+// sessions of accounts without SSO are ended (except the acting admin's). A
+// change of the provider or group rules ends SSO sessions in the same way.
 
 import { requireAdmin } from './auth.js';
+import { config } from '../config/env.js';
 import { redactUrl } from '../store/secrets.js';
 import { autoCreateEffective } from '../config/auth-settings.js';
 import {
-  AuthSettingsError, mergeAuthSettings, normalizeAuthPatch, redirectUriFor,
+  AuthSettingsError, mergeAuthSettings, normalizeAuthPatch, redirectUriFor, settingsFingerprint,
 } from '../store/oidc-settings.js';
 
 const KNOWN_FIELDS = new Set(['ssoEnabled', 'issuer', 'clientId', 'clientSecret', 'scopes', 'groupsClaim',
@@ -50,6 +52,9 @@ const providerChanged = (current, patch) => PROVIDER_FIELDS.some((k) => k in pat
 // with SSO themselves; it then still waits for verification to take effect.
 function lockoutProblem({ user, users, current, patch }) {
   if (patch.passwordLogin !== false || current.passwordLogin === false) return null;
+  if (config.passwordLoginForced) {
+    return 'PASSWORD_LOGIN=true is set in the environment of Parley and keeps password sign-in on. Remove it there and restart first.';
+  }
   if (user && users?.oidcIdentity(user.id)) return null;
   return 'Sign in with single sign-on at least once before turning off password sign-in, '
     + 'so you cannot lock yourself out.';
@@ -86,6 +91,12 @@ async function updateAuthSettings(req, res, { oidc, users }) {
     return res.status(500).json({ error: 'Could not save the settings file.' });
   }
   if (result.turnedOff) users?.revokePasswordOnlySessions(req.user?.id ?? null);
+  // Existing sessions were granted under the old provider, groups or admin rule.
+  const rules = settingsFingerprint(next);
+  if (rules !== settingsFingerprint(current)) {
+    if (current.enabled) users?.revokeSsoSessions(req.user?.id ?? null);
+    users?.rememberSsoRules(rules);
+  }
   res.json(authSettingsView(oidc));
 }
 

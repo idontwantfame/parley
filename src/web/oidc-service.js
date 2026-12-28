@@ -74,6 +74,10 @@ function createSerializer() {
 function bootWarnings(s, log) {
   const problem = s.enabled ? ssoConfigProblem(s) : null;
   if (problem) log.warn(`[oidc] single sign-on is enabled but not usable: ${problem}`);
+  if (config.passwordLoginForced) {
+    log.warn('[oidc] PASSWORD_LOGIN=true in the environment keeps password sign-in on, whatever the dashboard says. '
+      + 'Remove it once single sign-on works again.');
+  }
   if (s.passwordLogin === false && !isSsoVerified(s)) {
     log.warn('[oidc] PASSWORD_LOGIN=false takes effect only after an admin signs in with single sign-on '
       + 'under the current settings; password sign-in stays enabled until then.');
@@ -88,7 +92,7 @@ export function createOidcService({
   const warnLockedOut = () => {
     if (passwordLoginEffective(settings())) return;
     log.warn('[oidc] single sign-on is unavailable and password sign-in is turned off. To recover, '
-      + 'set PASSWORD_LOGIN=true in .env and restart Parley.');
+      + 'set PASSWORD_LOGIN=true in .env (with Docker: the one next to docker-compose.yml) and restart Parley.');
   };
   const cache = createDiscoveryCache({ discover, log, now, timeoutSec, onFailure: warnLockedOut });
 
