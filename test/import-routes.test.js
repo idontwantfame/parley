@@ -18,7 +18,7 @@ import { runImport } from '../src/pipeline/import.js';
 
 const READY = { available: true, speakerDetection: true, reason: null };
 
-function setup({ isAdmin = true, capability = READY, maxBytes = 1_000_000, client = null, startImport } = {}) {
+function setup({ isAdmin = true, capability = READY, maxBytes = 1_000_000, client = null, startImport, freeBytes } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'parley-import-api-'));
   const db = openDb(':memory:');
   setGuildConfig(db, 'g1', { language: 'pl' });
@@ -28,7 +28,7 @@ function setup({ isAdmin = true, capability = READY, maxBytes = 1_000_000, clien
   app.use((req, _res, next) => { req.authResolved = true; req.user = { isAdmin }; next(); });
   app.use('/api', sameOrigin);
   app.use('/api', apiRouter({ db, client, imports: {
-    capability: async () => capability, dataDir: dir, maxBytes, log: { error: () => {} },
+    capability: async () => capability, dataDir: dir, maxBytes, log: { error: () => {} }, ...(freeBytes ? { freeBytes } : {}),
     startImport: startImport ?? (async (_db, meetingId, job) => { jobs.push({ meetingId, ...job }); }),
   } }));
   app.use(jsonErrorHandler({ error: () => {} }));
@@ -167,11 +167,16 @@ test('uploads over the size cap get 413 and leave no partial file', async () => 
         controller.enqueue(new Uint8Array(500));
       },
     });
-    const res = await fetch(`${base}/api/guilds/g1/imports`, { method: 'POST', body, duplex: 'half',
-      headers: { 'content-type': 'application/octet-stream' } });
-    assert.equal(res.status, 413);
-    assert.match((await res.json()).error, /larger than/);
+    // The server answers and closes while the client is still sending, so the
+    // client reads the 413 or sees the connection close: both are a refusal.
+    const reply = await fetch(`${base}/api/guilds/g1/imports`, { method: 'POST', body, duplex: 'half',
+      headers: { 'content-type': 'application/octet-stream' } })
+      .then(async (res) => ({ status: res.status, error: (await res.json()).error }))
+      .catch((err) => ({ closed: err.cause?.code ?? err.message }));
+    if (reply.closed) assert.match(reply.closed, /ECONNRESET|EPIPE|UND_ERR_SOCKET|terminated/);
+    else { assert.equal(reply.status, 413); assert.match(reply.error, /larger than/); }
     assert.equal(meetingCount(db), 0);
+    for (let i = 0; i < 100 && uploads(dir).length; i++) await new Promise((resolve) => setTimeout(resolve, 20));
     assert.deepEqual(uploads(dir), []);
   });
 });
@@ -318,5 +323,58 @@ test('every refused upload closes the connection', async () => {
       assert.ok(res.status >= 400, `status ${res.status}`);
       assert.equal(res.headers.get('connection'), 'close', `status ${res.status}`);
     }
+  });
+});
+
+test('an upload the disk has no room for is refused before it is stored', async () => {
+  const MIB = 1024 ** 2;
+  let free = 400 * MIB;
+  await withServer({ freeBytes: async () => free }, async ({ base, dir, db }) => {
+    const res = await upload(base);
+    assert.equal(res.status, 507);
+    assert.match((await res.json()).error, /not enough free space/i);
+    assert.deepEqual([uploads(dir), meetingCount(db)], [[], 0]);
+    free = 600 * MIB;
+    assert.equal((await upload(base)).status, 202);
+    free = null; // a file system that cannot tell does not block imports
+    assert.equal((await upload(base)).status, 202);
+  });
+});
+
+test('only a few imports may wait, and a finished one makes room', async () => {
+  const running = [];
+  const startImport = () => new Promise((resolve) => { running.push(resolve); });
+  await withServer({ startImport }, async ({ base, dir }) => {
+    for (let i = 0; i < 4; i++) assert.equal((await upload(base)).status, 202);
+    const refused = await upload(base);
+    assert.equal(refused.status, 429);
+    assert.match((await refused.json()).error, /waiting/);
+    assert.equal(uploads(dir).length, 4);
+    running[0]();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal((await upload(base)).status, 202);
+  });
+});
+
+test('an upload whose meeting cannot be created leaves no file and no place taken', async () => {
+  await withServer({}, async ({ base, dir, db }) => {
+    const { createImportedMeeting } = db;
+    db.createImportedMeeting = () => { throw new Error('database is locked'); };
+    for (let i = 0; i < 5; i++) assert.equal((await upload(base)).status, 500);
+    assert.deepEqual(uploads(dir), []);
+    db.createImportedMeeting = createImportedMeeting;
+    assert.equal((await upload(base)).status, 202);
+  });
+});
+
+test('an upload that does not tell its size needs room for the largest one', async () => {
+  const MIB = 1024 ** 2;
+  await withServer({ maxBytes: 300 * MIB, freeBytes: async () => 600 * MIB }, async ({ base, dir }) => {
+    const body = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(10)); c.close(); } });
+    const res = await fetch(`${base}/api/guilds/g1/imports`, { method: 'POST', body, duplex: 'half',
+      headers: { 'content-type': 'application/octet-stream' } });
+    assert.equal(res.status, 507);
+    assert.deepEqual(uploads(dir), []);
+    assert.equal((await upload(base)).status, 202);
   });
 });

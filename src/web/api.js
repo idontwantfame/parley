@@ -11,26 +11,25 @@ import { getVocabulary, setVocabulary } from '../store/vocabulary.js';
 import { validateSetup, availableProviders } from '../commands/setup-logic.js';
 import { config as env } from '../config/env.js';
 import { askMeeting } from '../adapters/summarizer/ask.js';
-import { getSummarizer } from '../adapters/summarizer/index.js';
-import { buildTranscript, computeTalkTime } from '../pipeline/summarize.js';
-import { resolveSummaryLanguage } from '../adapters/summarizer/languages.js';
 import { SUMMARY_PROMPT } from '../adapters/summarizer/notes.js';
 import { DEFAULT_OVERVIEW_PROMPT } from '../adapters/summarizer/ollama.js';
 import { listModels, clearModelCache, DEFAULT_MODELS, CATALOG_PROVIDERS } from '../adapters/summarizer/models.js';
 import { secretStatus, setProviderKey, isSecretProvider, connectionStatus, setConnection, redactUrl } from '../store/secrets.js';
 import { COMMAND_CATALOG } from '../commands/definitions.js';
 import { retryMeeting, retryPlan, retryEligible, regeneratePlan, regenerateSummary } from '../pipeline/retry.js';
+import { mergeAndSummarize, mergeRefusal } from '../pipeline/merge.js';
 import { finishReviewedMeeting } from '../pipeline/orchestrator.js';
 import { sharedSpeakerPrefix } from '../pipeline/transcribe.js';
 import { availableSttProviders } from '../adapters/stt/index.js';
 import { sidecarCapability } from '../adapters/stt-client.js';
 import { isAdminRequest, requireAdmin } from './auth.js';
-import { readMeetingExport, meetingExportBasename, renderMeetingMarkdown, autoExportMeeting } from '../delivery/meeting-export.js';
-import { campaignContextFor } from '../campaign/journal.js';
-import { meetingProgress, withMeetingProgress } from '../pipeline/progress.js';
+import { readMeetingExport, meetingExportBasename, renderMeetingMarkdown } from '../delivery/meeting-export.js';
+import { meetingProgress } from '../pipeline/progress.js';
 import { postNotes } from '../delivery/post.js';
 import { deliverSavedNotes } from '../delivery/status.js';
 import { pruneMeetings, removeMeetingArtifacts } from '../store/meeting-retention.js';
+import { failedAudioExpiresAt } from '../store/failed-audio.js';
+import { isRecordedTurn } from '../voice/audio.js';
 import {
   ADMIN_CONFIG_FIELDS, MEETING_PAGE_MAX, configInputError, intQuery, isSingleQuery, questionOf,
 } from './api-input.js';
@@ -39,6 +38,7 @@ import { mountTodoRoutes } from './todo-routes.js';
 import { mountImportRoutes } from './import-routes.js';
 import { mountAuthSettingsRoutes } from './auth-settings-routes.js';
 import { createRegenerationState } from './regeneration-state.js';
+import { createQuestionDesk } from './question-desk.js';
 
 function audioDir(id) {
   return join(env.dataDir, 'audio', String(id));
@@ -56,9 +56,6 @@ function requireAdminForFields(fields) {
 
 const artifactDirs = () => ({ dataDir: env.dataDir, exportDir: env.exportDir });
 
-export const PENDING_RETRY_MERGE =
-  "Retry this meeting's transcription before merging (some speakers' audio is still waiting to be transcribed).";
-
 // A Discord user id, a speaker of an imported recording (import-<meeting>-<n>),
 // or a voice found on a shared microphone (shared-<meeting>-<user id>-<n>).
 const SPEAKER_ID = /^(?:[1-9]\d{16,19}|import-[1-9]\d{0,15}-\d{1,3}|shared-[1-9]\d{0,15}-[1-9]\d{16,19}-\d{1,3})$/;
@@ -68,10 +65,12 @@ function canPlayRecording(meeting, req) {
     || (meeting?.status === 'done' && !!meeting.audio_retained);
 }
 
-export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAudio = ensureMixedWav, imports = {}, oidc = null, users = null }) {
+export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAudio = ensureMixedWav, imports = {}, oidc = null, users = null, questionLimit }) {
   const r = Router();
   // Whether the local sidecar can tell speakers apart (shared by imports).
   const speakerCapability = imports.capability ?? (() => sidecarCapability());
+  // One limit for all questions to the model, whichever page they come from.
+  const answerQuestion = createQuestionDesk({ limit: questionLimit });
   // Summary regeneration status per meeting (guards double-submits; finished
   // results expire after a while).
   const regeneration = createRegenerationState();
@@ -171,7 +170,8 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
 
   // Dashboard aggregates — headline stats, talk-time leaderboard, timeline.
   r.get('/guilds/:g/stats', (req, res) => {
-    res.json(db.statsBundle(req.params.g, 30));
+    // `tz`: the viewer's time zone (IANA name), so evening meetings count for their day.
+    res.json(db.statsBundle(req.params.g, 30, { timeZone: typeof req.query.tz === 'string' ? req.query.tz : undefined }));
   });
 
   // Meeting detail bundle: notes, transcript, this meeting's todos, the
@@ -215,6 +215,9 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
       } : null,
       regenerate: { eligible: regen.ok, reason: regen.reason || null, ...regeneration.get(id) },
       hasAudio,
+      // When the raw audio of a failed or unreviewed meeting is deleted (null: not by itself).
+      audioExpiresAt: (audioFiles ?? []).some((name) => isRecordedTurn(audioDir(id), name))
+        ? failedAudioExpiresAt(db, meeting, { days: env.failedAudioRetentionDays, keptDays: env.audioRetentionDays }) : null,
       // Epoch ms at 0 s of the recording, so the player can seek to a line's
       // start_ms. Recordings archived before this was saved fall back to the
       // first line (usually within a second of the true start).
@@ -391,33 +394,6 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
     res.json({ ok: true });
   });
 
-  // Summarize a merged meeting's combined transcript and swap in the new notes
-  // (transactionally; action items that survive keep their done state).
-  async function resummarizeMerged(target) {
-    const utterances = db.listUtterances(target.id).map((u) => ({
-      displayName: u.display_name, userId: u.user_id, text: u.text,
-      startMs: u.start_ms, endMs: u.end_ms,
-    }));
-    const cfg = getGuildConfig(db, target.guild_id);
-    const meta = {
-      channelName: target.channel_name, date: target.started_at,
-      attendees: db.listAttendees(target.id).map((a) => a.display_name),
-      summaryLanguage: resolveSummaryLanguage(cfg),
-      summaryPrompt: cfg.summaryPrompt,
-      campaignContext: campaignContextFor(db, target),
-    };
-    const summarizer = getSummarizer(cfg);
-    const notes = await summarizer.summarize(buildTranscript(utterances), meta);
-    const modelUsed = summarizer.lastUsed ?? `${cfg.summarizerProvider}:${cfg.summarizerModel || ''}`;
-    db.replaceSummary(target.id, target.guild_id, notes, computeTalkTime(utterances), modelUsed, target.started_at);
-  }
-
-  // Would a retry re-transcribe this meeting from the PCM still on disk?
-  function awaitsRetranscription(meeting) {
-    const plan = retryPlan(db, meeting.id, { dataDir: env.dataDir });
-    return plan.action === 'retranscribe' && retryEligible(meeting, plan);
-  }
-
   // Look up merge sources: an error { status, error } or { sources }.
   function mergeSources(target, rawIds) {
     const ids = [...new Set((Array.isArray(rawIds) ? rawIds : []).map(Number))]
@@ -431,10 +407,8 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
       const busy = busyReason(m);
       if (busy) return { status: 409, error: `Meeting ${m.id}: ${busy}` };
     }
-    // A retry would rebuild the target's transcript from its own PCM only (and
-    // a source's PCM is deleted by the merge), so merged lines would be lost.
-    if ([target, ...sources].some(awaitsRetranscription)) return { status: 409, error: PENDING_RETRY_MERGE };
-    return { sources };
+    const refusal = mergeRefusal(db, target, sources);
+    return refusal ? { status: 409, error: refusal } : { sources };
   }
 
   // Merge sourceIds into the target meeting, then re-summarize the combined
@@ -445,22 +419,9 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
     const { sources, status, error } = mergeSources(target, req.body?.sourceIds);
     if (error) return res.status(status).json({ error });
 
-    const merged = db.mergeMeetings(target.id, sources.map((m) => m.id));
-    try {
-      // Progress is registered before the first await, so the target can't be
-      // deleted, retried or merged again while this runs.
-      await withMeetingProgress(target.id, null, async () => {
-        // The sources are gone from the db; drop their audio and transcript
-        // exports (never throws), then re-summarize the combined transcript.
-        await Promise.all(sources.map((m) => removeMeetingArtifacts(m, artifactDirs())));
-        await resummarizeMerged(target);
-      });
-    } catch (e) {
-      // Data is already merged; surface the summarize failure but don't unwind.
-      await autoExportMeeting(db, target.id);
-      return res.status(502).json({ error: e.message, merged });
-    }
-    await autoExportMeeting(db, target.id);
+    const { merged, error: summaryError } = await mergeAndSummarize(db, target, sources);
+    // The meetings are merged either way; `merged` tells the dashboard so.
+    if (summaryError) return res.status(502).json({ error: summaryError.userMessage ?? summaryError.message, merged });
     res.json({ ok: true, merged });
   });
 
@@ -606,7 +567,8 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
       } catch { /* surface via status only */ }
     }
     const nicknameError = result.patch.botNickname !== undefined ? await applyBotNickname(req.params.g) : null;
-    res.json({ ok: true, config, sidecar: sidecarStatus, nicknameError });
+    // Read again: starting the sidecar can take a minute, and another change may have been saved meanwhile.
+    res.json({ ok: true, config: getGuildConfig(db, req.params.g), sidecar: sidecarStatus, nicknameError });
   });
 
   // Full model catalog for a provider, queried live (Gemini ListModels, the
@@ -657,8 +619,13 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
     }
   });
 
+  // Ask the sidecar how it is now: it may have loaded a model, stopped or come
+  // back since the last time, also when Parley did not start it.
+  const currentSidecarStatus = async () => (sidecar?.refresh ? sidecar.refresh() : sidecar?.status() ?? null);
+
   // Overall onboarding + bot connection state for the UI. Never leaks secrets.
-  r.get('/system/status', (_req, res) => {
+  r.get('/system/status', async (_req, res) => {
+    const sidecarStatus = await currentSidecarStatus();
     const c = liveClient();
     res.json({
       connection: connectionStatus(env),
@@ -672,7 +639,7 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
             user: c?.user ? { tag: c.user.tag, id: c.user.id } : null, guildCount: c?.guilds?.cache?.size ?? 0 },
       managed: !!bot,
       sttUrl: redactUrl(env.sttUrl),
-      sidecar: sidecar ? sidecar.status() : null,
+      sidecar: sidecarStatus,
     });
   });
 
@@ -736,7 +703,7 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
       else if (action === 'restart') result = await sidecar.restart();
       else if (action === 'stop') result = await sidecar.stop();
       else if (action !== 'status') return res.status(400).json({ error: `Unknown action "${action}".` });
-      const status = sidecar.status();
+      const status = action === 'status' ? await currentSidecarStatus() : sidecar.status();
       if (!result.ok) return res.status(502).json({ error: result.error || 'Sidecar action failed.', sidecar: status });
       res.json({ ok: true, sidecar: status });
     } catch (e) {
@@ -751,18 +718,15 @@ export function apiRouter({ db, bot = null, client = null, sidecar = null, mixAu
     if (meeting.status === 'speaker_review') return res.status(409).json({ error: 'Review the speaker names before asking about this meeting.' });
     const question = questionOf(req.body);
     if (!question) return res.status(400).json({ error: 'question required' });
-    const transcript = db.listUtterances(id).map((u) => `${u.display_name}: ${u.text}`).join('\n');
-    try {
-      const answer = await askMeeting({
-        cfg: getGuildConfig(db, meeting.guild_id), env, question, transcript,
-        meta: { channelName: meeting.channel_name, date: meeting.started_at,
-          attendees: db.listAttendees(id).map((a) => a.display_name) },
-      });
-      res.json({ answer });
-    } catch (e) { res.status(502).json({ error: e.message }); }
+    await answerQuestion(req, res, async () => ({ answer: await askMeeting({
+      cfg: getGuildConfig(db, meeting.guild_id), env, question,
+      transcript: db.listUtterances(id).map((u) => `${u.display_name}: ${u.text}`).join('\n'),
+      meta: { channelName: meeting.channel_name, date: meeting.started_at,
+        attendees: db.listAttendees(id).map((a) => a.display_name) },
+    }) }));
   });
 
-  mountCampaignRoutes(r, { db, liveClient });
+  mountCampaignRoutes(r, { db, liveClient, answerQuestion });
   mountTodoRoutes(r, { db });
   // Sign-in settings (SSO + password login); the server always passes the OIDC
   // service, a bare apiRouter (tests) simply has no such routes.

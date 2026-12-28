@@ -5,7 +5,7 @@
 // background (src/pipeline/import.js) and reports through the usual
 // GET /meetings/:id/progress. Mounted onto the main router by apiRouter.
 import { createWriteStream } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, statfs } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { extname, join } from 'node:path';
 import { PassThrough, Transform } from 'node:stream';
@@ -26,6 +26,10 @@ export const DEFAULT_IMPORT_TITLE = 'Imported recording';
 export const IMPORT_REQUEST_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 // An upload that sends nothing for this long is treated as abandoned.
 export const IMPORT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+// Imports are processed one at a time; the others wait with their file on disk.
+const PENDING_MAX = 4; // one running and three waiting
+// Space an upload must leave free, for the converted audio and for recordings.
+const FREE_SPACE_RESERVE = 500 * 1024 ** 2;
 const TITLE_MAX = 100;
 const SPEAKERS_MAX = 20;
 const QUERY_FIELDS = ['title', 'startedAt', 'language', 'post', 'filename', 'speakers', 'minSpeakers', 'maxSpeakers'];
@@ -163,6 +167,16 @@ function refuse(req, res, status, error) {
   return res.set('Connection', 'close').status(status).json({ error });
 }
 
+// Free bytes where uploads are stored, or null when the system cannot tell.
+async function freeSpaceIn(dir) {
+  try {
+    const { bavail, bsize } = await statfs(dir);
+    return bavail * bsize;
+  } catch {
+    return null;
+  }
+}
+
 function capabilityError(capability, speakers) {
   if (!capability.available) return capability.reason || 'The local speech-to-text sidecar is not available.';
   if (speakers && !capability.speakerDetection) return capability.reason || 'Speaker detection is not available.';
@@ -183,8 +197,10 @@ function discordDelivery(db, liveClient, meetingId) {
 
 export function mountImportRoutes(r, {
   db, liveClient, capability = () => sidecarCapability(), startImport = runImport,
-  dataDir = config.dataDir, maxBytes = config.importMaxBytes, log = console,
+  dataDir = config.dataDir, maxBytes = config.importMaxBytes, log = console, freeBytes = () => freeSpaceIn(dataDir),
 }) {
+  const pending = new Set(); // declared sizes ({ bytes }) of uploads that arrive, wait or are processed
+  const arriving = new Set(); // those whose bytes are not all on disk yet
   const isKnownGuild = (guildId) => db.isKnownGuild(guildId) || !!liveClient()?.guilds?.cache?.has?.(guildId);
 
   r.get('/imports/capability', async (_req, res) => {
@@ -204,6 +220,25 @@ export function mountImportRoutes(r, {
     if (declared > maxBytes) return { status: 413, error: tooLargeMessage(maxBytes) };
     const unavailable = capabilityError(await capability(), options.speakers);
     return unavailable ? { status: 409, error: unavailable } : { options };
+  }
+
+  // Take a place for this upload, or say why there is none.
+  async function reserve(req) {
+    if (pending.size >= PENDING_MAX) return { status: 429, error: `${PENDING_MAX - 1} imports are already waiting. Try again when one of them is finished.` };
+    // Without a declared size it may be as large as the largest allowed one.
+    const upload = { bytes: Number(req.headers['content-length']) || maxBytes };
+    pending.add(upload);
+    arriving.add(upload);
+    const free = await freeBytes();
+    const needed = [...arriving].reduce((sum, { bytes }) => sum + bytes, FREE_SPACE_RESERVE);
+    if (free === null || free >= needed) return { upload };
+    release(upload);
+    return { status: 507, error: 'There is not enough free space on the server for this recording.' };
+  }
+
+  function release(upload) {
+    arriving.delete(upload);
+    pending.delete(upload);
   }
 
   async function receive(req, res, options) {
@@ -239,16 +274,37 @@ export function mountImportRoutes(r, {
   r.post('/guilds/:g/imports', requireAdmin, async (req, res) => {
     const { status, error, options } = await precheck(req);
     if (error) return refuse(req, res, status, error);
+    const place = await reserve(req);
+    if (place.error) return refuse(req, res, place.status, place.error);
     allowLongUpload(req);
-    const upload = await receive(req, res, options);
-    if (!upload) return;
+    let job = null;
+    try {
+      const saved = await receive(req, res, options);
+      arriving.delete(place.upload);
+      if (saved) job = await start(req.params.g, saved.path, options);
+    } finally {
+      if (!job) release(place.upload);
+    }
+    if (!job) return;
+    job.done.finally(() => release(place.upload));
+    res.status(202).json({ ok: true, meetingId: job.meetingId });
+  });
+
+  // File the upload as a meeting and process it in the background.
+  async function start(guildId, uploadPath, options) {
     const { title, startedAt, language, speakers, minSpeakers, maxSpeakers, post } = options;
-    const meetingId = db.createImportedMeeting({ guildId: req.params.g, title, startedAt });
+    let meetingId;
+    try {
+      meetingId = db.createImportedMeeting({ guildId, title, startedAt });
+    } catch (err) {
+      await rm(uploadPath, { force: true }); // no meeting would ever refer to it
+      throw err;
+    }
     const deliver = post ? discordDelivery(db, liveClient, meetingId) : null;
     // startImport registers progress synchronously, so a poll right after
-    // this response already sees the import running.
-    startImport(db, meetingId, { uploadPath: upload.path, language, speakers, minSpeakers, maxSpeakers, deliver })
+    // the response already sees the import running.
+    const done = startImport(db, meetingId, { uploadPath, language, speakers, minSpeakers, maxSpeakers, deliver })
       .catch((err) => log.error(`[import] meeting ${meetingId} failed: ${err?.userMessage || err?.message || err}`));
-    res.status(202).json({ ok: true, meetingId });
-  });
+    return { meetingId, done };
+  }
 }

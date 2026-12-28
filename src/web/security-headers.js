@@ -1,14 +1,14 @@
 // src/web/security-headers.js
 // Browser hardening headers for every dashboard response. The built UI loads
 // only its own scripts (no inline <script>, no eval), its own styles plus
-// React's inline style attributes and Google Fonts, plays recordings from the
+// React's inline style attributes, its own font files, plays recordings from the
 // API or blob: URLs, and talks only to its own origin.
 
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src 'self' https://fonts.gstatic.com data:",
+  "style-src 'self' 'unsafe-inline'",
+  "font-src 'self'",
   "img-src 'self' data: blob:",
   "media-src 'self' blob:",
   "connect-src 'self'",

@@ -21,11 +21,11 @@ function sandbox(t) {
   return dir;
 }
 
-async function serve(t, db, { bot = null, user, mixAudio } = {}) {
+async function serve(t, db, { bot = null, user, mixAudio, sidecar = null } = {}) {
   const app = express();
   app.use(express.json());
   if (user) app.use((req, _res, next) => { req.authResolved = true; req.user = user; next(); });
-  app.use('/api', apiRouter({ db, bot, client: null, ...(mixAudio ? { mixAudio } : {}) }));
+  app.use('/api', apiRouter({ db, bot, client: null, sidecar, ...(mixAudio ? { mixAudio } : {}) }));
   const server = app.listen(0, '127.0.0.1');
   await new Promise((r) => server.once('listening', r));
   t.after(() => server.close());
@@ -334,4 +334,61 @@ test('the recording streams inline with byte ranges for the dashboard player', a
   // The download link still gets a file attachment.
   const download = await call('GET', `/meetings/${id}/audio`);
   assert.match(download.headers.get('content-disposition'), /attachment/);
+});
+
+test('meeting detail says when the audio of a failed meeting is deleted, and only then', async (t) => {
+  const dir = sandbox(t);
+  const db = openDb(':memory:');
+  const failed = meeting(db, { status: 'transcription_failed' });
+  const withoutAudio = meeting(db, { status: 'transcription_failed' });
+  const done = meeting(db);
+  for (const id of [failed, done]) addAudio(dir, id);
+  const call = await serve(t, db);
+  const expiry = async (id) => (await (await call('GET', `/meetings/${id}`)).json()).audioExpiresAt;
+  const days = (Date.parse(await expiry(failed)) - Date.now()) / 86_400_000;
+  assert.ok(days > 29 && days <= 30, `${days} days`);
+  assert.equal(await expiry(withoutAudio), null);
+  assert.equal(await expiry(done), null);
+});
+
+test('old meetings are only removed after a confirmation', async (t) => {
+  sandbox(t);
+  const db = openDb(':memory:');
+  const old = meeting(db);
+  db.sql.prepare(`UPDATE meetings SET started_at = '2020-01-01T00:00:00Z', ended_at = NULL WHERE id = ?`).run(old);
+  const call = await serve(t, db);
+  for (const body of [{ days: 30 }, { days: 30, confirm: 'true' }, { days: 30, confirm: false }]) {
+    assert.deepEqual(await (await call('POST', '/system/prune', body)).json(), { eligible: 1, deleted: 0 });
+    assert.ok(db.getMeeting(old));
+  }
+  assert.equal((await call('POST', '/system/prune', { days: 0, confirm: true })).status, 400);
+  assert.equal((await (await call('POST', '/system/prune', { days: 30, confirm: true })).json()).deleted, 1);
+  assert.equal(db.getMeeting(old), undefined);
+});
+
+test('a setting saved while the sidecar starts is part of the first reply too', async (t) => {
+  const db = openDb(':memory:');
+  db.upsertGuild('g1', 'Guild');
+  let started;
+  let ready;
+  const starting = new Promise((resolve) => { started = resolve; });
+  const sidecar = { managed: () => true, status: () => ({ state: 'running' }), stop: async () => {},
+    start: () => { started(); return new Promise((resolve) => { ready = resolve; }); } };
+  const call = await serve(t, db, { sidecar });
+  const slow = call('PATCH', '/guilds/g1/config', { sttProvider: 'sidecar' });
+  await starting;
+  assert.equal((await call('PATCH', '/guilds/g1/config', { language: 'de' })).status, 200);
+  ready();
+  assert.equal((await (await slow).json()).config.language, 'de');
+});
+
+test('the activity chart counts days in the time zone of the viewer', async (t) => {
+  const db = openDb(':memory:');
+  const call = await serve(t, db);
+  const last = async (query) => (await (await call('GET', `/guilds/g1/stats${query}`)).json()).timeline.at(-1).date;
+  const today = (timeZone) => new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  // 25 hours apart, so they never have the same date.
+  assert.equal(await last('?tz=Pacific/Kiritimati'), today('Pacific/Kiritimati'));
+  assert.equal(await last('?tz=Pacific/Pago_Pago'), today('Pacific/Pago_Pago'));
+  assert.match(await last('?tz=nonsense'), /^\d{4}-\d{2}-\d{2}$/);
 });

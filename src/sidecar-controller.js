@@ -17,7 +17,8 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { config } from './config/env.js';
+import { config, DEFAULT_STT_URL } from './config/env.js';
+import { isTimeoutError } from './adapters/http.js';
 import { sttAuthHeaders, SIDECAR_NEEDS_KEY } from './adapters/stt-access.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -26,7 +27,6 @@ function isLocalHost(host) {
   return ['127.0.0.1', 'localhost', '0.0.0.0', '::1', '[::1]'].includes(host);
 }
 
-const DEFAULT_STT_URL = 'http://127.0.0.1:8000';
 const HEALTH_POLL_MS = 500;
 // How long stop() waits for our child to exit after SIGTERM (the sidecar
 // finishes its in-flight request), and then after SIGKILL.
@@ -43,6 +43,25 @@ function waitForExit(exited, ms) {
 
 function signal(child, name) {
   try { child.kill(name); } catch { /* already gone */ }
+}
+
+// How long a health answer is good enough for the dashboard.
+const STATUS_TTL_MS = 5_000;
+const NO_ANSWER = 'The transcription sidecar stopped answering.';
+
+// What the sidecar process gets from Parley's environment. Everything else
+// (the Discord token, provider keys, sign-in secrets) is none of its business.
+const SIDECAR_VARIABLES = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TMPDIR', 'TEMP', 'TMP',
+  'LD_LIBRARY_PATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'HTTP_PROXY', 'HTTPS_PROXY',
+  'NO_PROXY', 'ALL_PROXY', 'PYANNOTE_METRICS_ENABLED', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA']);
+const SIDECAR_PREFIXES = ['STT_', 'HF_', 'HUGGINGFACE_', 'TRANSFORMERS_', 'TORCH', 'PYTORCH_', 'CUDA', 'NVIDIA_', 'CT2_', 'OMP_', 'MKL_',
+  'KMP_', 'OPENBLAS_', 'PYTHON', 'DYLD_', 'LC_', 'XDG_'];
+
+export function sidecarEnvironment(env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => {
+    const upper = name.toUpperCase(); // proxies are often set in lower case
+    return SIDECAR_VARIABLES.has(upper) || SIDECAR_PREFIXES.some((prefix) => upper.startsWith(prefix));
+  }));
 }
 
 export class SidecarController {
@@ -64,6 +83,11 @@ export class SidecarController {
     this.unconfirmed = null;    // a child we signalled whose exit never arrived
     this.pythonPath = deps.pythonPath || join(ROOT, 'stt_sidecar', '.venv', 'bin', 'python');
     this.serverPath = deps.serverPath || join(ROOT, 'stt_sidecar', 'server.py');
+
+    this.now = deps.now || Date.now;
+    this.checkedAt = -Infinity; // when refresh() last asked for /health
+    this.refreshing = null;     // in-flight refresh(), shared by concurrent callers
+    this.unreachable = false;   // the last health request found nobody there (a timeout is not that)
 
     this.child = null;       // process we spawned (null if external/none)
     this.external = false;   // true once we adopt an already-running sidecar
@@ -88,6 +112,7 @@ export class SidecarController {
   }
 
   async healthy(timeoutMs = 1500) {
+    this.unreachable = false;
     try {
       const res = await this.fetchImpl(`${this.sttUrl.replace(/\/+$/, '')}/health`, {
         headers: this.authHeaders(), signal: AbortSignal.timeout(timeoutMs),
@@ -102,7 +127,35 @@ export class SidecarController {
         await res.text?.().catch(() => {});
       }
       return res.ok;
-    } catch { return false; }
+    } catch (err) {
+      this.unreachable = !isTimeoutError(err);
+      return false;
+    }
+  }
+
+  /** status(), after asking the sidecar how it is (at most every few seconds). */
+  async refresh() {
+    const changing = () => this.starting || this.stopping;
+    if (changing() || this.now() - this.checkedAt < STATUS_TTL_MS) {
+      await this.refreshing;
+      return this.status();
+    }
+    this.checkedAt = this.now();
+    const generation = this.generation;
+    this.refreshing = this.healthy().then((healthy) => {
+      if (changing() || generation !== this.generation) return; // start() or stop() knows better
+      if (healthy && this.state !== 'running') this._adoptResponder();
+      else if (!healthy && this.unreachable && this.external) this._externalGone();
+    }).finally(() => { this.refreshing = null; });
+    await this.refreshing;
+    return this.status();
+  }
+
+  _externalGone() {
+    this.external = false;
+    this.health = null;
+    this.state = 'stopped';
+    this.error = NO_ANSWER;
   }
 
   _pushLog(line) {
@@ -167,7 +220,7 @@ export class SidecarController {
     const { host, port } = this._bind();
     try {
       const child = this.spawnImpl(this.pythonPath, [this.serverPath], {
-        env: { ...process.env, STT_HOST: host, STT_PORT: String(port) },
+        env: { ...sidecarEnvironment(process.env), STT_HOST: host, STT_PORT: String(port) },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
       this.child = child;
@@ -251,7 +304,8 @@ export class SidecarController {
     const needsKey = h.auth === 'key' && !config.sttApiKey;
     return {
       state: this.state,
-      error: this.error ?? (needsKey ? SIDECAR_NEEDS_KEY : null),
+      // A sidecar whose transcriptions keep failing says why.
+      error: this.error ?? (needsKey ? SIDECAR_NEEDS_KEY : null) ?? (h.status === 'degraded' ? h.reason : null) ?? null,
       running: this.state === 'running',
       managed: this.managed(),
       external: this.external,

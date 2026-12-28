@@ -15,7 +15,7 @@ const UNASSIGNED_LIMIT = 200;
 
 const cleanName = (v) => (typeof v === 'string' ? v.trim().slice(0, 100) : '');
 
-export function mountCampaignRoutes(r, { db, liveClient }) {
+export function mountCampaignRoutes(r, { db, liveClient, answerQuestion }) {
   const getCampaignOr404 = (req, res) => {
     const c = db.getCampaign(Number(req.params.id));
     if (!c) res.status(404).json({ error: 'campaign not found' });
@@ -148,16 +148,12 @@ export function mountCampaignRoutes(r, { db, liveClient }) {
     if (!c) return;
     const question = questionOf(req.body);
     if (!question) return res.status(400).json({ error: 'question required' });
-    try {
-      res.json({ answer: await askCampaign(db, c.id, question, { env }) });
-    } catch (e) { res.status(502).json({ error: e.userMessage || e.message }); }
+    await answerQuestion(req, res, async () => ({ answer: await askCampaign(db, c.id, question, { env }) }));
   });
 
   r.post('/campaigns/:id/recap', async (req, res) => {
     const c = getCampaignOr404(req, res);
     if (!c) return;
-    try {
-      res.json({ recap: await recapCampaign(db, c.id, { sessions: req.body?.sessions, env }) });
-    } catch (e) { res.status(502).json({ error: e.userMessage || e.message }); }
+    await answerQuestion(req, res, async () => ({ recap: await recapCampaign(db, c.id, { sessions: req.body?.sessions, env }) }));
   });
 }

@@ -2,7 +2,10 @@
 import express from 'express';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { existsSync } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
+import { access } from 'node:fs/promises';
+import { config } from '../config/env.js';
+import { settingsFingerprint } from '../store/oidc-settings.js';
 import { apiRouter } from './api.js';
 import { securityHeaders } from './security-headers.js';
 import { applyServerTimeouts, requestDeadline, signedInIdleTimeout, REQUEST_TIMEOUT_MS } from './request-deadline.js';
@@ -46,9 +49,30 @@ function endPasswordOnlySessionsIfOff(users, oidc) {
   if (!oidc.passwordLoginEnabled()) users.revokePasswordOnlySessions();
 }
 
+// For Docker and other monitors, so without sign-in and without details: does
+// this process answer, can it read its database and write its data folder?
+function healthCheck(db, dataDir, log = console) {
+  return async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      db.sql.prepare('SELECT 1 FROM meetings LIMIT 1').get();
+      await access(dataDir, constants.W_OK);
+      res.json({ status: 'ok' });
+    } catch (e) {
+      log.error('[web] health check failed:', e.message);
+      res.status(503).json({ status: 'unhealthy' });
+    }
+  };
+}
+
+// Housekeeping for data from older versions; the dashboard works without it.
+function backfillTodos(db) {
+  try { db.backfillTodos(); } catch (e) { console.warn('[web] could not check the stored action items:', e.message); }
+}
+
 export function createWebServer({
   db, bot = null, client = null, sidecar = null, users = installUsers(db), oidc = createOidcService(),
-  requestTimeoutMs = REQUEST_TIMEOUT_MS, distDir = DIST,
+  requestTimeoutMs = REQUEST_TIMEOUT_MS, distDir = DIST, dataDir = config.dataDir,
 }) {
   const app = express();
   app.disable('x-powered-by');
@@ -61,6 +85,7 @@ export function createWebServer({
   // direct client spoof X-Forwarded-For and dodge the per-IP login rate limit.
   // Override with TRUSTED_PROXY when a non-loopback proxy fronts the app.
   app.set('trust proxy', process.env.TRUSTED_PROXY || 'loopback');
+  app.get('/healthz', healthCheck(db, dataDir));
   // A 64 KB vocabulary file can grow when encoded as a JSON string.
   app.use(express.json({ limit: '256kb' }));
 
@@ -72,6 +97,7 @@ export function createWebServer({
   // The SSO routes (/auth/oidc/login + /callback) are public GETs, so neither
   // the same-origin guard nor the session gate stands in their way.
   endPasswordOnlySessionsIfOff(users, oidc);
+  users.applySsoRules(settingsFingerprint(oidc.settings()));
   app.use(attachUser(users));
   app.use('/api', sameOrigin);
   app.use('/api', authRouter({ users, oidc }));
@@ -98,7 +124,7 @@ export async function startWebServer({
   db, bot = null, client = null, sidecar = null, port = 3000, host = process.env.WEB_UI_HOST || '127.0.0.1',
   maxAttempts = FALLBACK_ATTEMPTS, timeouts = {},
 }) {
-  db.backfillTodos();
+  backfillTodos(db);
   const users = installUsers(db);
   const oidc = createOidcService();
   // Connect to the identity provider in the background (never blocks boot).

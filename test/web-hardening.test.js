@@ -47,8 +47,8 @@ test('a malformed session cookie never breaks a route', async (t) => {
   assert.equal((await fetch(`${base}/api/guilds`, { headers: { cookie } })).status, 401);
 });
 
-const EXPECTED_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-  + "font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; media-src 'self' blob:; "
+const EXPECTED_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+  + "font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
   + "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
 // A built dashboard: the app shell plus one hashed asset.
